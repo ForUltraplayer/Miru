@@ -1,0 +1,33 @@
+/* @file index.css
+ * @brief Tailwind 진입 · 시스템 글꼴(외부 웹폰트 미사용)
+ */
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Segoe UI", "Malgun Gothic", "맑은 고딕", system-ui, sans-serif;
+  --font-mono: Consolas, "D2Coding", ui-monospace, monospace;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--color-slate-50);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+/* 썸네일 로드 시 아이콘 → 이미지 부드러운 교체 */
+@keyframes miru-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
