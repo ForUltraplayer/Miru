@@ -20,7 +20,16 @@ import {
   TrashIcon,
   UploadIcon,
 } from "../components/Icons";
-import { api, deviceLabel, errorText, events, type DeviceInfo, type FileEntry, type TransferProgress } from "../lib/api";
+import {
+  api,
+  deviceLabel,
+  errorText,
+  events,
+  type ConflictPolicy,
+  type DeviceInfo,
+  type FileEntry,
+  type TransferProgress,
+} from "../lib/api";
 
 type Props = {
   devices: DeviceInfo[];
@@ -42,7 +51,10 @@ const FAVORITES = [
 type Dialog =
   | { kind: "delete"; serial: string; paths: string[] }
   | { kind: "mkdir"; serial: string; dir: string }
-  | { kind: "rename"; serial: string; entry: FileEntry };
+  | { kind: "rename"; serial: string; entry: FileEntry }
+  | { kind: "conflict"; serial: string; dir: string; localPaths: string[]; conflicts: string[] };
+
+const localBaseName = (p: string): string => p.split(/[\\/]/).pop() ?? p;
 
 const parentPath = (p: string): string => (p === ROOT ? ROOT : p.slice(0, p.lastIndexOf("/")) || ROOT);
 
@@ -190,23 +202,31 @@ function PreviewDialog({ preview, onClose, onDownload }: { preview: Preview | nu
 
 function TransferBanner({ job, onCancel, onDismiss }: { job: TransferProgress; onCancel: () => void; onDismiss: () => void }) {
   const verb = job.kind === "upload" ? "업로드" : "다운로드";
+  const pct = job.done && !job.cancelled ? 100 : job.percent;
+  const filePct = !job.done && job.fileCount > 1 && job.filePercent !== null ? ` (${job.filePercent}%)` : "";
+  const skipped = job.skippedCount > 0 ? ` · ${job.skippedCount}건 건너뜀` : "";
   const status = !job.done
-    ? `${verb} 중 ${Math.min(job.fileIndex + 1, job.fileCount)}/${job.fileCount} · ${job.currentFile ?? ""}`
+    ? job.fileCount > 1
+      ? `${verb} 중 ${Math.min(job.fileIndex + 1, job.fileCount)}/${job.fileCount} · ${job.currentFile ?? ""}${filePct}`
+      : `${verb} 중 · ${job.currentFile ?? ""}`
     : job.cancelled
       ? `${verb} 취소됨 (${job.fileIndex}/${job.fileCount}개 완료)`
       : job.error
-        ? `${verb} 완료 · ${job.error}`
-        : `${verb} 완료 (${job.fileCount}개)`;
+        ? `${verb} 완료 · ${job.error}${skipped}`
+        : `${verb} 완료 (${job.fileCount}개)${skipped}`;
   return (
     <div className="flex items-center gap-3 px-4 py-2 text-xs">
       <div className="min-w-0 flex-1">
-        <p className={`truncate ${job.error ? "text-amber-800" : "text-slate-700"}`} title={status}>
-          {status}
-        </p>
+        <div className="flex items-center justify-between gap-2">
+          <p className={`min-w-0 truncate ${job.error ? "text-amber-800" : "text-slate-700"}`} title={status}>
+            {status}
+          </p>
+          {!job.done && <span className="shrink-0 font-medium text-indigo-700 tabular-nums">{pct}%</span>}
+        </div>
         <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-slate-200">
           <div
-            className={`h-full rounded-full transition-[width] ${job.cancelled ? "bg-slate-400" : job.error ? "bg-amber-500" : "bg-indigo-600"}`}
-            style={{ width: `${job.done && !job.cancelled ? 100 : job.percent}%` }}
+            className={`h-full rounded-full transition-[width] duration-150 ${job.cancelled ? "bg-slate-400" : job.error ? "bg-amber-500" : "bg-indigo-600"}`}
+            style={{ width: `${pct}%` }}
           />
         </div>
       </div>
@@ -375,12 +395,25 @@ export function FilesTab({ devices, active, notify }: Props) {
     [deviceSerial],
   );
 
+  const runUpload = useCallback(
+    (targetSerial: string, localPaths: string[], remoteDir: string, policy: ConflictPolicy) => {
+      api.fsUpload(targetSerial, localPaths, remoteDir, policy).catch((e) => notify(errorText(e)));
+    },
+    [notify],
+  );
+
   const startUpload = useCallback(
     (localPaths: string[]) => {
       if (!deviceSerial || localPaths.length === 0) return;
-      api.fsUpload(deviceSerial, localPaths, pathRef.current).catch((e) => notify(errorText(e)));
+      const existingLower = new Set(entries.map((e) => e.name.toLowerCase()));
+      const conflicts = localPaths.map(localBaseName).filter((name) => existingLower.has(name.toLowerCase()));
+      if (conflicts.length > 0) {
+        setDialog({ kind: "conflict", serial: deviceSerial, dir: pathRef.current, localPaths, conflicts });
+        return;
+      }
+      runUpload(deviceSerial, localPaths, pathRef.current, "rename");
     },
-    [deviceSerial, notify],
+    [deviceSerial, entries, runUpload],
   );
 
   useEffect(() => {
@@ -433,7 +466,7 @@ export function FilesTab({ devices, active, notify }: Props) {
 
   const pickUpload = () => {
     openDialog({ multiple: true, title: "폰으로 보낼 PC 파일 선택" })
-      .then((picked) => picked && startUpload(picked))
+      .then((picked) => picked && uploadRef.current(picked))
       .catch((e) => notify(errorText(e)));
   };
 
@@ -784,6 +817,76 @@ export function FilesTab({ devices, active, notify }: Props) {
             />
             <p className="mt-1.5 text-xs text-slate-400">{dialog?.kind === "rename" ? dialog.entry.path : `${dialog?.kind === "mkdir" ? dialog.dir : path}/`} · '/' 사용 불가</p>
           </form>
+        )}
+      </Modal>
+
+      <Modal
+        open={dialog?.kind === "conflict"}
+        title="같은 이름의 파일이 있습니다"
+        onClose={closeDialog}
+        footer={
+          <button type="button" onClick={closeDialog} className={btn}>
+            취소
+          </button>
+        }
+      >
+        {dialog?.kind === "conflict" && (
+          <>
+            <p>
+              <span className="font-mono text-xs text-slate-700">{dialog.dir}</span>에 이름이 겹치는 파일{" "}
+              <b className="font-semibold text-slate-800">{dialog.conflicts.length}개</b>가 있습니다. 처리 방법을 선택하세요.
+            </p>
+            <ul className="mt-2 max-h-28 overflow-y-auto rounded-lg bg-slate-50 px-3 py-2 font-mono text-xs text-slate-700">
+              {dialog.conflicts.slice(0, 10).map((name, idx) => (
+                <li key={`${name}-${idx}`} className="truncate whitespace-pre" title={name}>
+                  {name}
+                </li>
+              ))}
+              {dialog.conflicts.length > 10 && <li className="text-slate-400">외 {dialog.conflicts.length - 10}개</li>}
+            </ul>
+            <div className="mt-3 space-y-2">
+              <button
+                type="button"
+                autoFocus
+                onClick={() => {
+                  const current = dialog;
+                  setDialog(null);
+                  runUpload(current.serial, current.localPaths, current.dir, "rename");
+                }}
+                className="w-full rounded-lg border border-indigo-300 bg-indigo-50/70 px-3 py-2 text-left transition-colors hover:bg-indigo-100/80 focus-visible:outline-2 focus-visible:outline-indigo-500"
+              >
+                <div className="flex items-center gap-2 text-sm font-semibold text-indigo-800">
+                  새 이름으로 저장
+                  <span className="rounded-full bg-indigo-600 px-1.5 py-0.5 text-[10px] font-medium text-white">권장</span>
+                </div>
+                <p className="mt-0.5 text-xs text-indigo-700/80">이름 (1).확장자 형태로 기존 파일을 보존하며 업로드합니다</p>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const current = dialog;
+                  setDialog(null);
+                  runUpload(current.serial, current.localPaths, current.dir, "overwrite");
+                }}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-left transition-colors hover:border-amber-300 hover:bg-amber-50/60"
+              >
+                <div className="text-sm font-medium text-slate-800">덮어쓰기</div>
+                <p className="mt-0.5 text-xs text-slate-500">폰에 있는 같은 이름의 파일을 새 파일로 교체합니다</p>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const current = dialog;
+                  setDialog(null);
+                  runUpload(current.serial, current.localPaths, current.dir, "skip");
+                }}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-left transition-colors hover:bg-slate-50"
+              >
+                <div className="text-sm font-medium text-slate-800">건너뛰기</div>
+                <p className="mt-0.5 text-xs text-slate-500">겹치는 파일은 제외하고 나머지 파일만 업로드합니다</p>
+              </button>
+            </div>
+          </>
         )}
       </Modal>
     </div>

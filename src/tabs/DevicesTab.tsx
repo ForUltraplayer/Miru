@@ -147,6 +147,10 @@ function DeviceCard({ device, mirror, notify }: { device: DeviceInfo; mirror?: M
  * 지금 연결되지 않은 최근 무선 기기. adb mDNS 자동 연결 시 시리얼이 `adb-…._adb-tls-connect._tcp`로 바뀌므로
  * 통합 행의 별칭 시리얼이나 같은 모델명의 Wi-Fi 기기가 연결돼 있어도 연결된 것으로 본다.
  */
+function matchesHardwareSerial(serial: string, hw?: string | null): boolean {
+  return Boolean(hw) && serial.startsWith(`adb-${hw}-`);
+}
+
 function offlineRecents(recent: RecentWirelessDevice[], devices: DeviceInfo[]): RecentWirelessDevice[] {
   const online = devices.filter((d) => d.state === "device");
   return recent.filter(
@@ -155,17 +159,19 @@ function offlineRecents(recent: RecentWirelessDevice[], devices: DeviceInfo[]): 
         (d) =>
           d.serial === r.addr ||
           d.aliasSerials.includes(r.addr) ||
-          (d.connection === "wifi" && r.model !== null && d.model === r.model),
+          matchesHardwareSerial(d.serial, r.hardwareSerial) ||
+          d.aliasSerials.some((a) => matchesHardwareSerial(a, r.hardwareSerial)) ||
+          // 하드웨어 시리얼을 아는 기기는 같은 모델의 다른 폰으로 오인하지 않도록 모델명 대체 매칭을 쓰지 않는다.
+          (!r.hardwareSerial && d.connection === "wifi" && r.model !== null && d.model === r.model),
       ),
   );
 }
 
 function RecentRow({ item, notify }: { item: RecentWirelessDevice; notify: (m: string) => void }) {
   const [busy, setBusy] = useState(false);
-  const run = (action: () => Promise<unknown>, done?: string) => {
+  const run = (action: () => Promise<unknown>) => {
     setBusy(true);
     action()
-      .then(() => done && notify(done))
       .catch((e) => notify(errorText(e)))
       .finally(() => setBusy(false));
   };
@@ -178,7 +184,13 @@ function RecentRow({ item, notify }: { item: RecentWirelessDevice; notify: (m: s
       <button
         type="button"
         disabled={busy}
-        onClick={() => run(() => api.manualPairConnect({ connectAddr: item.addr }), `${item.model ?? item.addr} 무선 연결됨`)}
+        onClick={() =>
+          run(async () => {
+            const dev = await api.reconnectRecentWirelessDevice(item.addr, item.hardwareSerial);
+            const label = dev.model ?? item.model ?? dev.serial;
+            notify(dev.serial !== item.addr ? `${label} 무선 연결됨 (새 포트 ${dev.serial})` : `${label} 무선 연결됨`);
+          })
+        }
         className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
       >
         {busy ? "연결 중…" : "다시 연결"}

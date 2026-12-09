@@ -27,6 +27,7 @@ dist-ssr
 docs/phase*-result.md
 docs/review-*.md
 docs/release-*-result.md
+docs/v*-result.md
 docs/design.md
 
 # Bundled third-party binaries: run scripts/fetch-binaries.ps1 (source and hash in SOURCE.txt)

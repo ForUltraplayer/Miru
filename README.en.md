@@ -6,7 +6,7 @@ A Windows launcher for Android mirroring that runs the stock [scrcpy](https://gi
 
 | Item | Details |
 |---|---|
-| Version | 0.1.0 |
+| Version | 0.1.1 |
 | OS | Windows 10/11 x64 |
 | Mirroring engine | Stock scrcpy 5.0.1 · adb 37.0.1 (bundled, unmodified) |
 | Mirror window | Separate scrcpy window (Miru is the control window and tray icon) |
@@ -18,13 +18,13 @@ A Windows launcher for Android mirroring that runs the stock [scrcpy](https://gi
 |---|---|---|
 | Devices | USB and wireless detection | Live `adb track-devices` watch; duplicate wireless rows of the same phone merged into one |
 | Wireless | QR pairing | Scan with the phone's "Pair device with QR code" → automatic pair and connect |
-| Wireless | Manual connection | 6-digit pairing code and `IP:port` (for networks where QR fails); reconnect recent wireless devices |
+| Wireless | Manual connection | 6-digit pairing code and `IP:port` (for networks where QR fails); reconnect recent wireless devices with automatic mDNS port recovery |
 | Mirroring | One-click mirroring | Independent scrcpy window per device; resolution, FPS and bit-rate settings |
 | Mirroring | Auto screen-off | Turns the phone screen off when mirroring starts and keeps it off afterwards (on by default) |
 | Korean input | Input assist | UHID physical-keyboard mode plus automatic switch of the Windows IME to English while the mirror window is focused |
-| Korean input | PC Han/Eng key | While the mirror window is active, the PC Han/Eng key is sent to the phone as Shift+Space (can be turned off) |
+| Korean input | PC Han/Eng key | While the mirror window is active, the PC or remote desktop Han/Eng key is sent to the phone as Shift+Space (can be turned off) |
 | File explorer | Phone storage | Limited to `/sdcard`; favorites (Download, DCIM/Camera, Pictures, Documents) |
-| File explorer | Transfer and edit | Upload (file picker, drag and drop), download, new folder, rename, delete with confirmation, cancel transfer |
+| File explorer | Transfer and edit | Upload (file picker, drag and drop, conflict choice), download, file-size-based % progress, new folder, rename, delete with confirmation, cancel |
 | File explorer | View | Icons by file type; image thumbnails (jpg, png, webp, gif, bmp up to 20 MiB); click a thumbnail for a larger preview |
 | App | System tray | Close button minimizes to tray (on by default); tray menu to start/stop mirroring (up to 5 devices); Quit |
 
@@ -34,8 +34,8 @@ A Windows launcher for Android mirroring that runs the stock [scrcpy](https://gi
 
 | Type | File | Notes |
 |---|---|---|
-| Installer | `Miru_0.1.0_x64-setup.exe` | Per-user install (no admin rights); Korean/English installer UI |
-| Portable | `Miru_0.1.0_x64-portable.zip` | Extract and run `miru.exe`; keep `miru.exe` and the `resources\bin` folder together |
+| Installer | `Miru_0.1.1_x64-setup.exe` | Per-user install (no admin rights); Korean/English installer UI |
+| Portable | `Miru_0.1.1_x64-portable.zip` | Extract and run `miru.exe`; keep `miru.exe` and the `resources\bin` folder together |
 
 | Requirement | Details |
 |---|---|
@@ -44,7 +44,9 @@ A Windows launcher for Android mirroring that runs the stock [scrcpy](https://gi
 | Settings file | `%APPDATA%\Miru\config.json` (also for the portable build) |
 
 - If Windows Firewall prompts on the first QR pairing, allow `miru.exe`; if blocked, QR pairing times out and the manual connection must be used
-- Updating or uninstalling with the installer may close a running Miru
+- Updating or uninstalling with the installer first closes a running Miru
+- If the bundled `adb.exe` in the install folder is running, the installer runs `adb kill-server`, which stops the shared ADB server (port 5037)
+- Other tools using that ADB server, such as scrcpy or Android Studio, lose their connection and must reconnect
 
 ## 3. Usage
 
@@ -78,11 +80,12 @@ A Windows launcher for Android mirroring that runs the stock [scrcpy](https://gi
 |---|---|
 | Keep mirroring on exit (setting off) | Remaining scrcpy windows lose input assist and Han/Eng key mapping and are not managed on the next launch |
 | File names | Names containing a newline are not supported |
-| Download progress | Per file only (no progress within a file) |
-| Upload name conflict | A file is skipped if the same name already exists on the phone |
-| Wireless network | AP isolation or blocked multicast makes QR pairing fail; use the manual connection |
-| Wireless debugging port | The port changes when wireless debugging restarts; reconnecting a recent device fails and the new port must be entered |
-| Injected Han/Eng key | Han/Eng keys injected by remote desktop or macro tools are not mapped |
+| Upload name conflicts | Folders cannot be overwritten (rename or skip only); overwriting a folder with a file of the same name, or vice versa, is rejected |
+| Transfer progress | Folder transfers and uploads of files under 1 MiB show no intermediate % (per-item completion only) |
+| Upload temp files | If the app is killed during an overwrite upload, a `.miru_upload_*.tmp` file may remain in the target folder (delete it manually) |
+| Injected Han/Eng key | Conversion of Han/Eng keys injected by remote desktop or macro tools has not been measured per tool |
+| Wireless reconnect | If the saved IP is reassigned to another phone, Miru disconnects it; connect manually with `IP:port` |
+| Wireless network | AP isolation or blocked multicast makes QR pairing and automatic port recovery fail; use the manual connection |
 
 ## 6. Build
 
@@ -93,13 +96,13 @@ A Windows launcher for Android mirroring that runs the stock [scrcpy](https://gi
 | Dev run | `npm run tauri dev` |
 | Frontend checks | `npx tsc --noEmit`, `npm run build` |
 | Backend checks | `cd src-tauri` → `cargo check --all-targets`, `cargo test` |
-| Release build | `powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1` → `artifacts/v0.1.0/` |
+| Release build | `powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1` → `artifacts/v0.1.1/` |
 | Refresh third-party notices | After dependency changes: `node scripts/gen-third-party.mjs` |
 
 | Release asset | Contents |
 |---|---|
-| `Miru_0.1.0_x64-setup.exe` | NSIS installer |
-| `Miru_0.1.0_x64-portable.zip` | `miru.exe`, `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `LICENSES/`, `resources/bin/` (15 files) |
+| `Miru_0.1.1_x64-setup.exe` | NSIS installer |
+| `Miru_0.1.1_x64-portable.zip` | `miru.exe`, `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `LICENSES/`, `resources/bin/` (15 files) |
 | `ffmpeg-9.0.2.tar.xz`, `libusb-1.0.30.tar.gz` | LGPL corresponding source (upstream archives, SHA-256 verified) |
 | `SHA256SUMS.txt` | SHA-256 of the files above |
 

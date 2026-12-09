@@ -167,6 +167,7 @@ pub trait PairingAdb {
     fn pair(&self, addr: SocketAddrV4, password: &str) -> impl Future<Output = Result<(), String>> + Send;
     fn connect(&self, addr: SocketAddrV4) -> impl Future<Output = Result<(), String>> + Send;
     fn model(&self, serial: &str) -> impl Future<Output = Option<String>> + Send;
+    fn hardware_serial(&self, serial: &str) -> impl Future<Output = Option<String>> + Send;
     /// `ip`의 연결 서비스로 adb 서버가 이미 자동 연결한 온라인 시리얼(`…._adb-tls-connect._tcp`)과 `IP:포트`.
     fn auto_connected(&self, ip: Ipv4Addr) -> impl Future<Output = Option<(String, String)>> + Send;
 }
@@ -184,6 +185,9 @@ impl PairingAdb for BundledAdb {
     async fn model(&self, serial: &str) -> Option<String> {
         client::product_model(&self.0, serial).await
     }
+    async fn hardware_serial(&self, serial: &str) -> Option<String> {
+        client::hardware_serial(&self.0, serial).await
+    }
     async fn auto_connected(&self, ip: Ipv4Addr) -> Option<(String, String)> {
         let services = client::mdns_services(&self.0).await;
         if services.is_empty() {
@@ -198,7 +202,7 @@ pub enum Stage {
     Pairing,
     Connecting,
     /// `serial`은 adb 기기 시리얼(자동 연결 시 mDNS 이름), `addr`은 최근 기기에 남길 `IP:포트`.
-    Connected { serial: String, addr: String, model: Option<String> },
+    Connected { serial: String, addr: String, model: Option<String>, hardware_serial: Option<String> },
     /// 페어링은 됐으나 연결 포트를 못 찾았거나 connect 실패. 수동 탭에서 IP를 채워 이어 간다.
     PairedNeedConnect { ip: Ipv4Addr, message: Option<String> },
     Timeout,
@@ -289,7 +293,13 @@ pub async fn run_pipeline(
     // adb 서버 내장 mDNS가 페어링 직후 자동 연결하면 `adb connect IP:포트`를 더 부르지 않는다(같은 폰 2중 연결 방지).
     if let Some((serial, addr)) = poll_auto_connected(adb, ip, timing).await {
         let model = adb.model(&serial).await;
-        return Stage::Connected { serial, addr, model };
+        let hardware_serial = adb.hardware_serial(&serial).await.or_else(|| {
+            serial
+                .strip_suffix(&format!(".{}", client::MDNS_CONNECT_TYPE))
+                .and_then(client::serialno_from_instance)
+                .map(str::to_string)
+        });
+        return Stage::Connected { serial, addr, model, hardware_serial };
     }
     let port = match connect_ports.get(&ip) {
         Some(&port) => Some(port),
@@ -303,7 +313,8 @@ pub async fn run_pipeline(
         Ok(()) => {
             let serial = addr.to_string();
             let model = adb.model(&serial).await;
-            Stage::Connected { addr: serial.clone(), serial, model }
+            let hardware_serial = adb.hardware_serial(&serial).await;
+            Stage::Connected { addr: serial.clone(), serial, model, hardware_serial }
         }
         Err(e) => Stage::PairedNeedConnect { ip, message: Some(e) },
     }
@@ -553,6 +564,9 @@ mod tests {
         async fn model(&self, _serial: &str) -> Option<String> {
             Some("DemoPhone".into())
         }
+        async fn hardware_serial(&self, _serial: &str) -> Option<String> {
+            Some("TESTSERIAL001".into())
+        }
         async fn auto_connected(&self, _ip: Ipv4Addr) -> Option<(String, String)> {
             let mut n = self.auto_checks.lock().unwrap();
             *n += 1;
@@ -589,7 +603,12 @@ mod tests {
         let (stage, seen) = run(&adb, events, false).await;
         assert_eq!(
             stage,
-            Stage::Connected { serial: "192.168.0.7:41234".into(), addr: "192.168.0.7:41234".into(), model: Some("DemoPhone".into()) }
+            Stage::Connected {
+                serial: "192.168.0.7:41234".into(),
+                addr: "192.168.0.7:41234".into(),
+                model: Some("DemoPhone".into()),
+                hardware_serial: Some("TESTSERIAL001".into()),
+            }
         );
         assert!(*adb.auto_checks.lock().unwrap() >= 2, "자동 연결 확인 기간 동안 반복 확인");
         assert_eq!(seen, vec![Stage::Pairing, Stage::Connecting]);
@@ -607,7 +626,12 @@ mod tests {
         let (stage, seen) = run(&adb, events, false).await;
         assert_eq!(
             stage,
-            Stage::Connected { serial: AUTO_SERIAL.into(), addr: "192.168.0.7:41234".into(), model: Some("DemoPhone".into()) }
+            Stage::Connected {
+                serial: AUTO_SERIAL.into(),
+                addr: "192.168.0.7:41234".into(),
+                model: Some("DemoPhone".into()),
+                hardware_serial: Some("TESTSERIAL001".into()),
+            }
         );
         assert_eq!(seen, vec![Stage::Pairing, Stage::Connecting]);
         assert_eq!(*adb.calls.lock().unwrap(), vec!["pair 192.168.0.7:37011 PW12charsXYZ"]);
@@ -711,6 +735,9 @@ mod tests {
         async fn model(&self, _: &str) -> Option<String> {
             None
         }
+        async fn hardware_serial(&self, _: &str) -> Option<String> {
+            None
+        }
         async fn auto_connected(&self, _: Ipv4Addr) -> Option<(String, String)> {
             None
         }
@@ -758,6 +785,9 @@ mod tests {
             Err("시험용".into())
         }
         async fn model(&self, _: &str) -> Option<String> {
+            None
+        }
+        async fn hardware_serial(&self, _: &str) -> Option<String> {
             None
         }
         async fn auto_connected(&self, _: Ipv4Addr) -> Option<(String, String)> {

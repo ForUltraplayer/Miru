@@ -155,10 +155,20 @@ pub fn parse_pair_output(out: &str, secret: &str) -> Result<(), String> {
     })
 }
 
+/// `adb connect` 성공 종류. `AlreadyConnected`는 끊긴 전송 경로가 남아 있어도 나오므로 호출부가 상태를 다시 확인한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectOutcome {
+    Connected,
+    AlreadyConnected,
+}
+
 /// 성공 조건: `connected to ` 또는 `already connected to `로 시작하는 줄.
-pub fn parse_connect_output(out: &str) -> Result<(), String> {
-    if lines_lower(out).any(|l| l.starts_with("connected to ") || l.starts_with("already connected to ")) {
-        return Ok(());
+pub fn parse_connect_output(out: &str) -> Result<ConnectOutcome, String> {
+    if lines_lower(out).any(|l| l.starts_with("already connected to ")) {
+        return Ok(ConnectOutcome::AlreadyConnected);
+    }
+    if lines_lower(out).any(|l| l.starts_with("connected to ")) {
+        return Ok(ConnectOutcome::Connected);
     }
     let lower = out.to_ascii_lowercase();
     let detail = raw_detail(out, None);
@@ -195,6 +205,10 @@ pub async fn pair(adb: &Path, addr: &str, code: &str) -> Result<(), String> {
 }
 
 pub async fn connect(adb: &Path, addr: &str) -> Result<(), String> {
+    connect_outcome(adb, addr).await.map(|_| ())
+}
+
+pub async fn connect_outcome(adb: &Path, addr: &str) -> Result<ConnectOutcome, String> {
     let out = adb_output(adb, &["connect", addr], CONNECT_TIMEOUT, "연결").await?;
     parse_connect_output(&out)
 }
@@ -302,6 +316,37 @@ pub fn find_auto_connected(ip: &str, services: &[MdnsService], devices: &[(Strin
         })
 }
 
+/// 저장된 `saved_addr`(`IP:포트`)로 재연결이 실패했을 때 `adb mdns services`에서 시도할 `_adb-tls-connect._tcp` 연결 주소 후보.
+/// IPv4 주소만 쓰고(IPv6 · 포트 0 제외) 우선순위 순서로 모두 돌려준다:
+/// (1) `hardware_serial`이 일치하는 서비스 → (2) 같은 IPv4 주소의 서비스(다른 하드웨어 시리얼이 확인된 서비스는 제외).
+/// `exclude`(이미 시도해 실패한 주소)는 건너뛴다.
+pub fn find_updated_connect_addrs(
+    saved_addr: &str,
+    hardware_serial: Option<&str>,
+    services: &[MdnsService],
+    exclude: Option<&str>,
+) -> Vec<String> {
+    let hw = hardware_serial.filter(|s| !s.is_empty());
+    let connect_services: Vec<&MdnsService> = services
+        .iter()
+        .filter(|s| s.service_type == MDNS_CONNECT_TYPE && Some(s.addr.as_str()) != exclude)
+        .filter(|s| s.ip().parse::<std::net::Ipv4Addr>().is_ok())
+        .collect();
+    let by_hw = connect_services.iter().filter(|s| hw.is_some() && serialno_from_instance(&s.instance) == hw);
+    let saved_ip = saved_addr.rsplit_once(':').map(|(ip, _)| ip).filter(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok());
+    let by_ip = connect_services.iter().filter(|s| {
+        saved_ip == Some(s.ip())
+            && hw.is_none_or(|wanted| serialno_from_instance(&s.instance).is_none_or(|found| found == wanted))
+    });
+    let mut out: Vec<String> = Vec::new();
+    for s in by_hw.chain(by_ip) {
+        if !out.contains(&s.addr) {
+            out.push(s.addr.clone());
+        }
+    }
+    out
+}
+
 /// `adb version` 두 번째 줄의 `Version 37.0.1-...` 값.
 pub async fn adb_version(adb: &Path) -> Result<String, String> {
     let out = run_adb(adb, &["version"]).await?;
@@ -353,8 +398,8 @@ mod tests {
 
     #[test]
     fn connect_output_variants() {
-        assert!(parse_connect_output("connected to 192.168.0.7:41234").is_ok());
-        assert!(parse_connect_output("already connected to 192.168.0.7:41234").is_ok());
+        assert_eq!(parse_connect_output("connected to 192.0.2.7:41234"), Ok(ConnectOutcome::Connected));
+        assert_eq!(parse_connect_output("already connected to 192.0.2.7:41234"), Ok(ConnectOutcome::AlreadyConnected));
         let refused = parse_connect_output(
             "cannot connect to 192.168.0.7:41234: 대상 컴퓨터에서 연결을 거부했으므로 연결하지 못했습니다. (10061)",
         )
@@ -403,6 +448,45 @@ mod tests {
         assert_eq!(find_auto_connected("192.0.2.16", &services, &online), None);
         assert_eq!(find_auto_connected("192.0.2.15", &services, &[(serial, "offline".into())]), None);
         assert_eq!(find_auto_connected("192.0.2.15", &services, &[("192.0.2.15:45199".into(), "device".into())]), None);
+    }
+
+    #[test]
+    fn updated_connect_addrs_prefer_hardware_serial_then_same_ip() {
+        let services = parse_mdns_services(
+            "adb-TESTSERIAL001-AbCdEf	_adb-tls-connect._tcp	192.0.2.25:45200
+             adb-TESTSERIAL002-ZyXwVu	_adb-tls-connect._tcp	192.0.2.15:41111
+             ADB_WIFI_MIRU_abc	_adb-tls-pairing._tcp	192.0.2.15:37011
+",
+        );
+        let saved = "192.0.2.15:40000";
+        // 1) hardware_serial 일치 우선(IP가 바뀌어도 찾는다)
+        assert_eq!(find_updated_connect_addrs(saved, Some("TESTSERIAL001"), &services, Some(saved)), vec!["192.0.2.25:45200"]);
+        // 2) hardware_serial이 없고 같은 IPv4의 새 포트가 있으면 찾는다(v0.1.0 하위 호환)
+        assert_eq!(find_updated_connect_addrs(saved, None, &services, Some(saved)), vec!["192.0.2.15:41111"]);
+        // 3) 같은 IP라도 다른 hardware_serial로 확인된 기기는 연결하지 않는다
+        assert!(find_updated_connect_addrs(saved, Some("TESTSERIAL999"), &services, Some(saved)).is_empty());
+        // 4) 이미 실패한 같은 주소는 제외한다
+        assert!(find_updated_connect_addrs("192.0.2.25:45200", Some("TESTSERIAL001"), &services, Some("192.0.2.25:45200")).is_empty());
+    }
+
+    #[test]
+    fn updated_connect_addrs_keep_all_ipv4_candidates_in_order_and_drop_ipv6() {
+        // stale 포트가 먼저 나와도 뒤의 후보까지 모두 돌려주고, IPv6 서비스는 제외한다.
+        let services = parse_mdns_services(
+            "adb-TESTSERIAL001-AbCdEf	_adb-tls-connect._tcp	fe80::1:45000
+             adb-TESTSERIAL001-AbCdEf	_adb-tls-connect._tcp	192.0.2.15:45001
+             adb-TESTSERIAL001-GhIjKl	_adb-tls-connect._tcp	192.0.2.15:45002
+             adb-TESTSERIAL001-GhIjKl	_adb-tls-connect._tcp	192.0.2.15:45002
+",
+        );
+        assert_eq!(
+            find_updated_connect_addrs("192.0.2.15:40000", Some("TESTSERIAL001"), &services, Some("192.0.2.15:40000")),
+            vec!["192.0.2.15:45001", "192.0.2.15:45002"]
+        );
+        // 끊긴 `already connected` 경로를 정리한 뒤에는 같은 주소도 다시 후보가 된다(exclude 없음).
+        let same = parse_mdns_services("adb-TESTSERIAL001-AbCdEf	_adb-tls-connect._tcp	192.0.2.15:40000
+");
+        assert_eq!(find_updated_connect_addrs("192.0.2.15:40000", Some("TESTSERIAL001"), &same, None), vec!["192.0.2.15:40000"]);
     }
 
     #[test]

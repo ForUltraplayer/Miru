@@ -35,17 +35,24 @@ export type FileEntry = {
 
 export type FileKind = "dir" | "image" | "video" | "audio" | "document" | "archive" | "other";
 
+export type ConflictPolicy = "rename" | "overwrite" | "skip";
+
 export type TransferProgress = {
   jobId: string;
   kind: "upload" | "download";
   currentFile: string | null;
   fileIndex: number;
   fileCount: number;
-  /** 끝난 파일 수 기준 0~100. */
+  /** 전체 진행률(0~100): 다중 파일 시 완료 파일과 현재 파일 진행률을 합산. */
   percent: number;
+  /** 현재 파일 내부 진행률(0~100). */
+  filePercent: number | null;
   done: boolean;
   cancelled: boolean;
+  /** 실패 항목 요약(건너뜀 제외). */
   error: string | null;
+  /** 이름 충돌로 건너뛴 항목 수. */
+  skippedCount: number;
 };
 
 export type AppConfig = {
@@ -68,6 +75,7 @@ export type AppConfig = {
 export type RecentWirelessDevice = {
   addr: string;
   model: string | null;
+  hardwareSerial?: string | null;
   lastConnectedAt: number;
 };
 
@@ -140,11 +148,13 @@ export const api = {
   startQrPairing: () => invoke<QrSession>("start_qr_pairing"),
   cancelQrPairing: (sessionId: string) => invoke<void>("cancel_qr_pairing", { sessionId }),
   manualPairConnect: (input: ManualConnectInput) => invoke<DeviceInfo>("manual_pair_connect", input),
+  reconnectRecentWirelessDevice: (addr: string, hardwareSerial?: string | null) =>
+    invoke<DeviceInfo>("reconnect_recent_wireless_device", { addr, hardwareSerial: hardwareSerial ?? undefined }),
   disconnectDevice: (serial: string) => invoke<DisconnectResult>("disconnect_device", { serial }),
   removeRecentWirelessDevice: (addr: string) => invoke<RecentWirelessDevice[]>("remove_recent_wireless_device", { addr }),
   fsList: (serial: string, path: string) => invoke<FileEntry[]>("fs_list", { serial, path }),
-  fsUpload: (serial: string, localPaths: string[], remoteDir: string) =>
-    invoke<{ jobId: string }>("fs_upload", { serial, localPaths, remoteDir }),
+  fsUpload: (serial: string, localPaths: string[], remoteDir: string, conflictPolicy: ConflictPolicy = "rename") =>
+    invoke<{ jobId: string }>("fs_upload", { serial, localPaths, remoteDir, conflictPolicy }),
   fsDownload: (serial: string, remotePaths: string[], localDir: string) =>
     invoke<{ jobId: string }>("fs_download", { serial, remotePaths, localDir }),
   fsCancelTransfer: (jobId: string) => invoke<boolean>("fs_cancel_transfer", { jobId }),

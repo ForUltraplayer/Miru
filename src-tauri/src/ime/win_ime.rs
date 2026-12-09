@@ -7,7 +7,10 @@
 //! `UnhookWindowsHookEx`한다. 키보드 훅 콜백은 `CTX`(IME 처리 중 재진입 대기 상태일 수 있음)를 건드리지 않고,
 //! `SendInput`은 콜백 밖 메시지 루프에서 한다.
 
-use super::{HangulKeyRemap, HeldModifiers, ImeBackend, ImeMode, KeyAction, Tracker, IME_CMODE_NATIVE, switch_sequence};
+use super::{
+    HangulKeyRemap, HeldModifiers, ImeBackend, ImeMode, KeyAction, MIRU_INJECTED_EXTRA_INFO, Tracker, IME_CMODE_NATIVE,
+    switch_sequence,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +20,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
@@ -202,6 +206,7 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
                 r.on_key(
                     info.vkCode,
                     info.flags & LLKHF_INJECTED != 0,
+                    info.dwExtraInfo,
                     info.flags & LLKHF_UP != 0,
                     info.time,
                     foreground_is_mirror,
@@ -254,11 +259,19 @@ fn send_phone_switch(shift_held: bool) {
                     wScan: scan,
                     dwFlags: KEYEVENTF_SCANCODE | if up { KEYEVENTF_KEYUP } else { 0 },
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: MIRU_INJECTED_EXTRA_INFO,
                 },
             },
         })
         .collect();
+    // 주입 직후 쿨다운 기준 시각(KBDLLHOOKSTRUCT.time과 같은 틱 시계). SendInput 호출 동안 빌림을 유지하지 않는다.
+    // SAFETY: 순수 조회 함수.
+    let now = unsafe { GetTickCount() };
+    KEY_REMAP.with(|r| {
+        if let Ok(mut r) = r.try_borrow_mut() {
+            r.note_sent(now);
+        }
+    });
     // SAFETY: inputs는 호출 동안 유효하고 크기는 INPUT 구조체 크기다.
     unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
 }

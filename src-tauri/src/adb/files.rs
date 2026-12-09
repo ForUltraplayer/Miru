@@ -1,24 +1,47 @@
 //! @file adb/files.rs
 //! @brief `/sdcard` 파일 탐색: 경로 정규화 · 셸 이스케이프 · `ls` 파서 · 목록 · 새 폴더 · 이름 변경 · 삭제 ·
-//! `adb push`/`pull` 전송 작업(파일 단위 `fs:progress` · 취소 · 앱 종료 정리)
+//! `adb push`/`pull` 전송 작업(파일 크기 기반 실시간 `%` `fs:progress` · 업로드 충돌 정책 · 덮어쓰기 임시 파일 교체 ·
+//! 취소 · 앱 종료 정리)
 
 use crate::proc::{hidden_command, kill_pid};
-use serde::Serialize;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 
 pub const ROOT: &str = "/sdcard";
 const RC_MARKER: &str = "__MIRU_RC__";
 const NODIR_MARKER: &str = "__MIRU_NODIR__";
 const EXISTS_MARKER: &str = "__MIRU_EXISTS__";
+const DIR_MARKER: &str = "__MIRU_DIR__";
 const SHELL_TIMEOUT: Duration = Duration::from_secs(20);
 const DELETE_TIMEOUT: Duration = Duration::from_secs(120);
 /// 셸 명령 한 번에 넣는 삭제 경로 수(오래된 adb의 셸 명령 길이 제한 대비).
 const DELETE_CHUNK: usize = 50;
+/// `fs:progress` 이벤트 발행 최소 간격(과도한 이벤트 폭주 방지).
+const PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
+/// 전송 오류 요약용으로 보관할 최근 비진행 출력 줄 수 상한.
+const MAX_TAIL_LINES: usize = 32;
+/// 보관 줄 1건의 최대 바이트 수.
+const MAX_LINE_BYTES: usize = 512;
+/// `\r`/`\n` 없이 이어지는 비정상 스트림에서 한 줄 버퍼의 최대 바이트 수.
+const MAX_PENDING_LINE_BYTES: usize = 4096;
+/// 업로드 자동 이름 변경 최대 시도 횟수(`이름 (1)` .. `이름 (999)`).
+const MAX_RENAME_ATTEMPTS: usize = 999;
+/// 다운로드 중 PC 대상 파일 크기 조회 간격(추가 adb 호출 없음).
+const DOWNLOAD_POLL: Duration = Duration::from_millis(250);
+/// 업로드 중 폰 대상 파일 크기 조회 간격(`adb shell stat` 1회).
+const UPLOAD_POLL: Duration = Duration::from_millis(400);
+/// 업로드 크기 조회 1회의 시간 제한.
+const UPLOAD_POLL_TIMEOUT: Duration = Duration::from_secs(2);
+/// 이 크기 이상인 파일만 업로드 중 폰 크기를 조회한다.
+const UPLOAD_POLL_MIN_BYTES: u64 = 1024 * 1024;
+/// adb 파이프 `[NN%]`가 이 시간 안에 왔으면 폰 크기 조회를 생략한다.
+const PIPE_FRESH: Duration = Duration::from_secs(1);
 
 // ---------------------------------------------------------------------------
 // 경로 · 이름 검증 · 셸 이스케이프 (단위 테스트 대상)
@@ -341,12 +364,35 @@ pub async fn delete(adb: &Path, serial: &str, paths: &[String]) -> Result<(), St
     Ok(())
 }
 
+#[cfg(test)]
 async fn exists(adb: &Path, serial: &str, path: &str) -> Result<bool, String> {
+    Ok(remote_kind(adb, serial, path).await?.is_some())
+}
+
+/// 폰 경로 종류(폴더 · 그 외). 없으면 `None`.
+async fn remote_kind(adb: &Path, serial: &str, path: &str) -> Result<Option<RemoteKind>, String> {
     let q = shell_quote(path);
-    Ok(shell(adb, serial, &format!("if [ -e {q} ]; then echo {EXISTS_MARKER}; fi"), SHELL_TIMEOUT)
-        .await?
-        .stdout
-        .contains(EXISTS_MARKER))
+    let out = shell(
+        adb,
+        serial,
+        &format!("if [ -d {q} ]; then echo {DIR_MARKER}; elif [ -e {q} ]; then echo {EXISTS_MARKER}; fi"),
+        SHELL_TIMEOUT,
+    )
+    .await?;
+    Ok(if out.stdout.contains(DIR_MARKER) {
+        Some(RemoteKind::Dir)
+    } else if out.stdout.contains(EXISTS_MARKER) {
+        Some(RemoteKind::File)
+    } else {
+        None
+    })
+}
+
+/// 폰 일반 파일 크기(`stat -L -c %s`). 폴더 · 없음 · 실패는 `None`.
+async fn remote_file_size(adb: &Path, serial: &str, path: &str, timeout: Duration) -> Option<u64> {
+    let q = shell_quote(path);
+    let out = shell(adb, serial, &format!("if [ -f {q} ]; then stat -L -c %s -- {q}; fi"), timeout).await.ok()?;
+    out.stdout.lines().map(str::trim).find(|l| !l.is_empty())?.parse().ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -360,7 +406,28 @@ pub enum TransferKind {
     Download,
 }
 
-/// `fs:progress` 이벤트 본문. `percent`는 끝난 파일 수 기준(파일 단위 진행률).
+/// 폰 경로 종류.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteKind {
+    File,
+    Dir,
+}
+
+/// 업로드 시 폰 대상 폴더에 같은 이름이 이미 있을 때의 처리 정책.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConflictPolicy {
+    /// 기본값: `이름 (1).확장자` 등 미존재 이름으로 안전 업로드.
+    #[default]
+    Rename,
+    /// 기존 파일 덮어쓰기: 같은 폴더 임시 파일에 받은 뒤 `mv -f`로 교체(취소 · 실패 시 임시 파일만 삭제, 원본 유지).
+    /// 폴더 충돌(폰 폴더 · PC 폴더)은 중첩 복사를 막으려고 거부한다.
+    Overwrite,
+    /// 겹치는 파일 건너뜀.
+    Skip,
+}
+
+/// `fs:progress` 이벤트 본문. `percent`는 전체 진행률(0..=100), `file_percent`는 현재 파일 진행률(0..=100).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TransferProgress {
@@ -370,14 +437,178 @@ pub struct TransferProgress {
     pub file_index: usize,
     pub file_count: usize,
     pub percent: u8,
+    pub file_percent: Option<u8>,
     pub done: bool,
     pub cancelled: bool,
-    /// 끝났을 때 실패 · 건너뜀 항목 요약(없으면 `None`).
+    /// 끝났을 때 실패 항목 요약(없으면 `None`). 사용자가 고른 건너뜀은 넣지 않는다.
     pub error: Option<String>,
+    /// 끝났을 때 충돌 정책 `skip`으로 건너뛴 항목 수.
+    pub skipped_count: usize,
 }
 
-pub fn percent(done: usize, total: usize) -> u8 {
-    if total == 0 { 100 } else { u8::try_from(done * 100 / total).unwrap_or(100) }
+/// 다중 파일 전체 진행률: `(완료 파일 수 * 100 + 현재 파일 퍼센트) / 전체 파일 수`.
+pub fn overall_percent(file_index: usize, file_percent: u8, total: usize) -> u8 {
+    if total == 0 {
+        return 100;
+    }
+    let completed = file_index.min(total);
+    let current = if completed < total { usize::from(file_percent.min(100)) } else { 0 };
+    let num = completed.saturating_mul(100).saturating_add(current);
+    u8::try_from((num / total).min(100)).unwrap_or(100)
+}
+
+/// 선두 ANSI CSI 이스케이프 시퀀스(`\x1b[...<문자>`)를 제거한다.
+fn strip_leading_ansi(mut s: &str) -> &str {
+    while let Some(rest) = s.strip_prefix("\x1b[") {
+        let Some(end) = rest.bytes().position(|b| (0x40..=0x7E).contains(&b)) else {
+            break;
+        };
+        s = &rest[end + 1..];
+    }
+    s
+}
+
+fn parse_percent_token(inner: &str) -> Option<u8> {
+    let trimmed = inner.trim().trim_start_matches('~').trim();
+    let digits = trimmed.strip_suffix('%')?.trim();
+    if digits.is_empty() || digits.len() > 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u8>().ok().filter(|&p| p <= 100)
+}
+
+/// 번들 `adb 37.0.1` `push`/`pull` 진행 줄(줄 머리 `[ 42%] /sdcard/...`, `[100%] ...`)에서 퍼센트(`0..=100`)를 뽑는다.
+/// 줄 머리가 `[NN%]`가 아닌 줄(요약 줄 · 오류 줄 · 파일 이름 안의 `(50%)`)은 `None`이라 오류 원문 보관 대상으로 남는다.
+pub fn parse_adb_progress_percent(segment: &str) -> Option<u8> {
+    let clean = strip_leading_ansi(segment.trim()).trim_start();
+    let (inside, _) = clean.strip_prefix('[')?.split_once(']')?;
+    parse_percent_token(inside)
+}
+
+/// 전송된 크기 비율(`0..=99`). 끝 판정은 adb 종료 코드로 하므로 크기만으로는 100%를 내지 않는다.
+pub fn size_percent(current: u64, total: u64) -> Option<u8> {
+    if total == 0 {
+        return None;
+    }
+    let pct = u128::from(current.min(total)) * 100 / u128::from(total);
+    Some(u8::try_from(pct.min(99)).unwrap_or(99))
+}
+
+/// 최근 비진행 출력 줄만 상한 내에서 보관한다(대량 파일 전송 시 메모리 무한 누적 방지).
+#[derive(Default)]
+struct TailLines {
+    lines: VecDeque<String>,
+}
+
+impl TailLines {
+    fn push(&mut self, raw: &str) {
+        let trimmed = strip_leading_ansi(raw.trim()).trim();
+        if trimmed.is_empty() || parse_adb_progress_percent(trimmed).is_some() {
+            return;
+        }
+        let capped = if trimmed.len() > MAX_LINE_BYTES {
+            let mut end = MAX_LINE_BYTES;
+            while !trimmed.is_char_boundary(end) {
+                end -= 1;
+            }
+            &trimmed[..end]
+        } else {
+            trimmed
+        };
+        if self.lines.len() >= MAX_TAIL_LINES {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(capped.to_string());
+    }
+
+    fn into_text(self) -> String {
+        self.lines.into_iter().collect::<Vec<_>>().join("\n")
+    }
+}
+
+/// 이벤트 발행 조절: 직전 발행 값보다 큰 값만 발행(단조 증가)하고, 최소 간격(`PROGRESS_THROTTLE`) 안에 온 값은
+/// 보류했다가 다음 값 또는 `flush`에서 발행한다. `100%`는 즉시 발행.
+struct ProgressThrottle {
+    last_percent: u8,
+    pending: Option<u8>,
+    last_emit: Option<Instant>,
+    interval: Duration,
+}
+
+impl ProgressThrottle {
+    fn new(initial: u8, interval: Duration) -> Self {
+        Self { last_percent: initial, pending: None, last_emit: None, interval }
+    }
+
+    fn ready(&self, pct: u8, now: Instant) -> bool {
+        pct == 100 || self.last_emit.is_none_or(|t| now.saturating_duration_since(t) >= self.interval)
+    }
+
+    /// 새 값을 받아 지금 발행할 값을 돌려준다.
+    fn offer(&mut self, pct: u8, now: Instant) -> Option<u8> {
+        let candidate = pct.min(100).max(self.pending.unwrap_or(0));
+        if candidate <= self.last_percent {
+            return None;
+        }
+        self.pending = Some(candidate);
+        self.flush(now)
+    }
+
+    /// 보류 값이 있고 간격이 지났으면 발행할 값을 돌려준다.
+    fn flush(&mut self, now: Instant) -> Option<u8> {
+        let pct = self.pending?;
+        if !self.ready(pct, now) {
+            return None;
+        }
+        self.pending = None;
+        self.last_percent = pct;
+        self.last_emit = Some(now);
+        Some(pct)
+    }
+}
+
+/// 파이프를 청크 스트림으로 읽으며 `\r`/`\n` 단위로 진행률을 파싱하고, 오류 메시지용 최근 비진행 줄만 남긴다.
+async fn drain_pipe<R: tokio::io::AsyncRead + Unpin>(mut pipe: R, on_percent: impl Fn(u8)) -> String {
+    let mut tail = TailLines::default();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 4096];
+    let flush = |pending: &mut Vec<u8>, tail: &mut TailLines| {
+        if pending.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(pending);
+        if let Some(pct) = parse_adb_progress_percent(&text) {
+            on_percent(pct);
+        } else {
+            tail.push(&text);
+        }
+        pending.clear();
+    };
+    loop {
+        match pipe.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                for &b in &buf[..n] {
+                    if b == b'\r' || b == b'\n' {
+                        flush(&mut pending, &mut tail);
+                    } else if pending.len() < MAX_PENDING_LINE_BYTES {
+                        pending.push(b);
+                    }
+                }
+            }
+        }
+    }
+    flush(&mut pending, &mut tail);
+    tail.into_text()
+}
+
+/// `이름`에 `(n)` 접미사를 붙인다(`photo.jpg` → `photo (1).jpg`, `.env` → `.env (1)`).
+pub fn numbered_name(name: &str, n: usize) -> String {
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        _ => (name, String::new()),
+    };
+    format!("{stem} ({n}){ext}")
 }
 
 /// `dir` 안에서 `name`과 겹치지 않는 경로(`이름 (1).확장자` …). PC 파일을 덮어쓰지 않으려고 쓴다.
@@ -386,14 +617,227 @@ pub fn unique_local_path(dir: &Path, name: &str, exists: impl Fn(&Path) -> bool)
     if !exists(&first) {
         return first;
     }
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
-        _ => (name, String::new()),
-    };
     (1..)
-        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
+        .map(|n| dir.join(numbered_name(name, n)))
         .find(|p| !exists(p))
         .expect("무한 반복자")
+}
+
+/// 업로드 대상 결정 결과.
+/// `remote_path`는 `adb push` 대상, `replace`가 있으면 전송 성공 뒤 `mv -f`로 그 경로(기존 파일)를 교체한다.
+/// `created_new`가 `true`이면 `remote_path`는 이번 전송으로 새로 생기는 경로라 취소 시 지워도 된다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UploadTarget {
+    Transfer {
+        remote_path: String,
+        display_name: String,
+        created_new: bool,
+        replace: Option<String>,
+    },
+    Skip {
+        reason: String,
+    },
+}
+
+pub trait RemoteProbe {
+    fn kind(&self, path: &str) -> impl Future<Output = Result<Option<RemoteKind>, String>> + Send;
+    fn list_names(&self, dir: &str) -> impl Future<Output = Vec<String>> + Send;
+}
+
+struct AdbProbe<'a> {
+    adb: &'a Path,
+    serial: &'a str,
+}
+
+impl RemoteProbe for AdbProbe<'_> {
+    async fn kind(&self, path: &str) -> Result<Option<RemoteKind>, String> {
+        remote_kind(self.adb, self.serial, path).await
+    }
+
+    async fn list_names(&self, dir: &str) -> Vec<String> {
+        list(self.adb, self.serial, dir)
+            .await
+            .map(|entries| entries.into_iter().map(|e| e.name).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// 덮어쓰기 업로드용 임시 파일 이름(같은 폴더 · 숨김 파일).
+pub fn upload_temp_name(job_id: &str, index: usize) -> String {
+    format!(".miru_upload_{job_id}_{index}.tmp")
+}
+
+/// 업로드 충돌 정책에 따라 원격 저장 경로 · 교체 대상 · 신규 생성 여부를 결정한다.
+/// 오류 문구에는 파일 이름을 넣지 않는다(호출부가 앞에 붙임).
+pub async fn resolve_upload_target<P: RemoteProbe>(
+    probe: &P,
+    remote_dir: &str,
+    name: &str,
+    local_is_dir: bool,
+    policy: ConflictPolicy,
+    temp_name: &str,
+) -> Result<UploadTarget, String> {
+    let initial = join(remote_dir, name);
+    let Some(existing) = probe.kind(&initial).await? else {
+        return Ok(UploadTarget::Transfer {
+            remote_path: initial,
+            display_name: name.to_string(),
+            created_new: true,
+            replace: None,
+        });
+    };
+    match policy {
+        ConflictPolicy::Skip => Ok(UploadTarget::Skip {
+            reason: format!("{name}: 폰에 같은 이름이 있어 건너뜀"),
+        }),
+        ConflictPolicy::Overwrite => match (local_is_dir, existing) {
+            (false, RemoteKind::File) => Ok(UploadTarget::Transfer {
+                remote_path: join(remote_dir, temp_name),
+                display_name: name.to_string(),
+                created_new: true,
+                replace: Some(initial),
+            }),
+            (false, RemoteKind::Dir) => Err(
+                "폰에 같은 이름의 폴더가 있어 파일로 덮어쓸 수 없습니다. 새 이름으로 저장 또는 건너뛰기를 선택하세요".into(),
+            ),
+            (true, _) => Err(
+                "폴더는 덮어쓸 수 없습니다(기존 폴더 안에 중첩 복사됨). 새 이름으로 저장 또는 건너뛰기를 선택하세요".into(),
+            ),
+        },
+        ConflictPolicy::Rename => {
+            let mut existing_lower: HashSet<String> =
+                probe.list_names(remote_dir).await.into_iter().map(|n| n.to_lowercase()).collect();
+            existing_lower.insert(name.to_lowercase());
+            for n in 1..=MAX_RENAME_ATTEMPTS {
+                let candidate = numbered_name(name, n);
+                if validate_name(&candidate).is_err() {
+                    return Err("새 이름이 너무 깁니다(255바이트 이하)".into());
+                }
+                let lower = candidate.to_lowercase();
+                if existing_lower.contains(&lower) {
+                    continue;
+                }
+                let path = join(remote_dir, &candidate);
+                if probe.kind(&path).await?.is_none() {
+                    return Ok(UploadTarget::Transfer {
+                        remote_path: path,
+                        display_name: candidate,
+                        created_new: true,
+                        replace: None,
+                    });
+                }
+                existing_lower.insert(lower);
+            }
+            Err("겹치지 않는 새 이름을 찾지 못했습니다".into())
+        }
+    }
+}
+
+/// 업로드 취소 시 원격 대상 경로를 정리해도 되는지 판정한다.
+/// 기존 경로(`created_new == false`)는 원본 보호를 위해 절대 지우지 않는다. 덮어쓰기는 임시 파일만 신규 경로다.
+pub fn should_cleanup_remote_on_cancel(created_new: bool) -> bool {
+    created_new
+}
+
+/// 업로드 항목 1건의 폰 조작 경계(앱: adb · 시험: 명령 기록).
+pub trait UploadOps {
+    /// `local`을 `remote`로 보낸다. `index`는 진행 이벤트용 항목 순번.
+    fn push(&self, local: &Path, remote: &str, display_name: &str, index: usize) -> impl Future<Output = Step> + Send;
+    /// `mv -f -- tmp dest`.
+    fn replace(&self, tmp: &str, dest: &str) -> impl Future<Output = Result<(), String>> + Send;
+    /// `rm -f`(`recursive`면 `rm -rf`). 실패는 무시한다.
+    fn remove(&self, path: &str, recursive: bool) -> impl Future<Output = ()> + Send;
+}
+
+/// 업로드 항목 1건: 전송 → (덮어쓰기면) 교체. 취소 · 실패 시 이번에 만든 경로만 지우고 기존 파일은 건드리지 않는다.
+pub async fn upload_one<O: UploadOps>(
+    ops: &O,
+    local: &Path,
+    remote_path: &str,
+    display_name: &str,
+    created_new: bool,
+    replace: Option<&str>,
+    index: usize,
+) -> Step {
+    match ops.push(local, remote_path, display_name, index).await {
+        Step::Done => match replace {
+            None => Step::Done,
+            Some(dest) => match ops.replace(remote_path, dest).await {
+                Ok(()) => Step::Done,
+                Err(e) => {
+                    ops.remove(remote_path, false).await;
+                    Step::Failed(format!("기존 파일 교체 실패(기존 파일 유지): {e}"))
+                }
+            },
+        },
+        Step::Failed(e) => {
+            if replace.is_some() {
+                ops.remove(remote_path, false).await;
+            }
+            Step::Failed(e)
+        }
+        Step::Cancelled => {
+            if should_cleanup_remote_on_cancel(created_new) {
+                ops.remove(remote_path, replace.is_none()).await;
+            }
+            Step::Cancelled
+        }
+    }
+}
+
+/// 업로드 묶음 결과.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct UploadOutcome {
+    pub failures: Vec<String>,
+    pub skipped: usize,
+    /// 취소된 항목 순번(취소 없으면 `None`).
+    pub cancelled_at: Option<usize>,
+}
+
+/// 업로드 묶음 처리(충돌 판정 · 전송 · 교체 · 건너뜀 집계). 앱과 시험이 같은 순서를 쓴다.
+pub async fn run_uploads<P: RemoteProbe, O: UploadOps>(
+    probe: &P,
+    ops: &O,
+    items: Vec<(PathBuf, String)>,
+    remote_dir: &str,
+    policy: ConflictPolicy,
+    job_id: &str,
+    is_cancelled: impl Fn() -> bool,
+) -> UploadOutcome {
+    let mut outcome = UploadOutcome::default();
+    for (i, (local, name)) in items.into_iter().enumerate() {
+        if is_cancelled() {
+            outcome.cancelled_at = Some(i);
+            return outcome;
+        }
+        let target = resolve_upload_target(probe, remote_dir, &name, local.is_dir(), policy, &upload_temp_name(job_id, i)).await;
+        if is_cancelled() {
+            outcome.cancelled_at = Some(i);
+            return outcome;
+        }
+        let (remote_path, display_name, created_new, replace) = match target {
+            Ok(UploadTarget::Transfer { remote_path, display_name, created_new, replace }) => {
+                (remote_path, display_name, created_new, replace)
+            }
+            Ok(UploadTarget::Skip { .. }) => {
+                outcome.skipped += 1;
+                continue;
+            }
+            Err(e) => {
+                outcome.failures.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        match upload_one(ops, &local, &remote_path, &display_name, created_new, replace.as_deref(), i).await {
+            Step::Done => {}
+            Step::Failed(e) => outcome.failures.push(format!("{name}: {e}")),
+            Step::Cancelled => {
+                outcome.cancelled_at = Some(i);
+                return outcome;
+            }
+        }
+    }
+    outcome
 }
 
 /// Windows 파일 이름에 못 쓰는 문자를 `_`로 바꾼다(폰 이름 그대로 PC에 받을 때).
@@ -440,10 +884,19 @@ pub struct TransferJobs {
 }
 
 /// 파일 하나 전송 결과.
-enum Step {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
     Done,
     Failed(String),
     Cancelled,
+}
+
+/// 전송 중 대상 파일 크기로 퍼센트를 산출하는 조회 대상.
+enum SizeSource {
+    /// PC 대상 파일(다운로드) · 원격 전체 크기.
+    Local { path: PathBuf, total: u64 },
+    /// 폰 대상 파일(업로드) · PC 원본 크기.
+    Remote { path: String, total: u64 },
 }
 
 impl TransferJobs {
@@ -470,38 +923,20 @@ impl TransferJobs {
         serial: String,
         local_paths: &[String],
         remote_dir: &str,
+        policy: ConflictPolicy,
     ) -> Result<String, String> {
         let remote_dir = normalize_remote_path(remote_dir)?;
         let items = upload_items(local_paths)?;
         self.spawn(sink, TransferKind::Upload, move |job| async move {
             let total = items.len();
-            let mut failures = Vec::new();
-            for (i, (local, name)) in items.into_iter().enumerate() {
-                job.emit(Some(name.clone()), i, total, false, false, None);
-                let target = join(&remote_dir, &name);
-                match exists(&adb, &serial, &target).await {
-                    Ok(true) => {
-                        failures.push(format!("{name}: 폰에 같은 이름이 있어 건너뜀"));
-                        continue;
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        failures.push(format!("{name}: {e}"));
-                        continue;
-                    }
-                }
-                let args = ["-s".into(), serial.clone(), "push".into(), local.into_os_string().to_string_lossy().to_string(), target.clone()];
-                match job.run(&adb, &args).await {
-                    Step::Done => {}
-                    Step::Failed(e) => failures.push(format!("{name}: {e}")),
-                    Step::Cancelled => {
-                        // 이번 파일은 전송 전에 없던 경로이므로 부분 업로드분을 지운다.
-                        let _ = shell(&adb, &serial, &format!("rm -rf -- {}", shell_quote(&target)), SHELL_TIMEOUT).await;
-                        return job.finish_cancelled(i, total);
-                    }
-                }
+            let probe = AdbProbe { adb: &adb, serial: &serial };
+            let ops = AdbUploadOps { job: &job, adb: &adb, serial: &serial, total };
+            let outcome =
+                run_uploads(&probe, &ops, items, &remote_dir, policy, &job.job_id, || *job.cancel.borrow()).await;
+            match outcome.cancelled_at {
+                Some(i) => job.finish_cancelled(i, total),
+                None => job.finish(total, outcome.failures, outcome.skipped),
             }
-            job.finish(total, failures);
         })
     }
 
@@ -528,12 +963,20 @@ impl TransferJobs {
             let total = sources.len();
             let mut failures = Vec::new();
             for (i, source) in sources.into_iter().enumerate() {
+                if *job.cancel.borrow() {
+                    return job.finish_cancelled(i, total);
+                }
                 let name = base_name(&source).to_string();
-                job.emit(Some(name.clone()), i, total, false, false, None);
+                job.emit(Some(name.clone()), i, total, Some(0), false, false, None);
                 // 같은 이름 PC 파일은 덮어쓰지 않고 `이름 (n)`으로 받는다.
                 let target = unique_local_path(&local_dir, &windows_safe_name(&name), |p| p.exists());
+                // 일반 파일만 크기를 미리 읽어 전송 중 PC 대상 파일 크기로 퍼센트를 낸다(폴더는 항목 단위).
+                let size = remote_file_size(&adb, &serial, &source, SHELL_TIMEOUT)
+                    .await
+                    .filter(|&n| n > 0)
+                    .map(|total| SizeSource::Local { path: target.clone(), total });
                 let args = ["-s".into(), serial.clone(), "pull".into(), source.clone(), target.to_string_lossy().to_string()];
-                match job.run(&adb, &args).await {
+                match job.run(&adb, &serial, &args, Some(name.clone()), i, total, size).await {
                     Step::Done => {}
                     Step::Failed(e) => failures.push(format!("{name}: {e}")),
                     Step::Cancelled => {
@@ -543,7 +986,7 @@ impl TransferJobs {
                     }
                 }
             }
-            job.finish(total, failures);
+            job.finish(total, failures, 0);
         })
     }
 
@@ -562,6 +1005,43 @@ impl TransferJobs {
     }
 }
 
+/// 앱의 업로드 폰 조작: `adb push`(진행 이벤트) · `mv -f` · `rm`.
+struct AdbUploadOps<'a> {
+    job: &'a JobCtx,
+    adb: &'a Path,
+    serial: &'a str,
+    total: usize,
+}
+
+impl UploadOps for AdbUploadOps<'_> {
+    async fn push(&self, local: &Path, remote: &str, display_name: &str, index: usize) -> Step {
+        self.job.emit(Some(display_name.to_string()), index, self.total, Some(0), false, false, None);
+        // adb 파이프 `[NN%]`는 콘솔이 아니면 중간 줄이 나오지 않을 수 있어, 큰 파일은 폰 대상 파일 크기도 조회한다.
+        let size = std::fs::metadata(local)
+            .ok()
+            .filter(|m| m.is_file() && m.len() >= UPLOAD_POLL_MIN_BYTES)
+            .map(|m| SizeSource::Remote { path: remote.to_string(), total: m.len() });
+        let args = [
+            "-s".into(),
+            self.serial.to_string(),
+            "push".into(),
+            local.to_string_lossy().to_string(),
+            remote.to_string(),
+        ];
+        self.job.run(self.adb, self.serial, &args, Some(display_name.to_string()), index, self.total, size).await
+    }
+
+    async fn replace(&self, tmp: &str, dest: &str) -> Result<(), String> {
+        let out = shell(self.adb, self.serial, &format!("mv -f -- {} {}", shell_quote(tmp), shell_quote(dest)), SHELL_TIMEOUT).await?;
+        if out.rc == Some(0) { Ok(()) } else { Err(out.error_detail()) }
+    }
+
+    async fn remove(&self, path: &str, recursive: bool) {
+        let flag = if recursive { "-rf" } else { "-f" };
+        let _ = shell(self.adb, self.serial, &format!("rm {flag} -- {}", shell_quote(path)), SHELL_TIMEOUT).await;
+    }
+}
+
 struct JobCtx {
     sink: ProgressSink,
     job_id: String,
@@ -572,37 +1052,80 @@ struct JobCtx {
 }
 
 impl JobCtx {
-    fn emit(&self, current_file: Option<String>, index: usize, total: usize, done: bool, cancelled: bool, error: Option<String>) {
-        (self.sink)(TransferProgress {
+    #[allow(clippy::too_many_arguments)]
+    fn progress(
+        &self,
+        current_file: Option<String>,
+        index: usize,
+        total: usize,
+        file_percent: Option<u8>,
+        done: bool,
+        cancelled: bool,
+        error: Option<String>,
+    ) -> TransferProgress {
+        let overall = if done && !cancelled {
+            100
+        } else {
+            overall_percent(index, file_percent.unwrap_or(0), total)
+        };
+        TransferProgress {
             job_id: self.job_id.clone(),
             kind: self.kind,
             current_file,
             file_index: index,
             file_count: total,
-            percent: percent(if done && !cancelled { total } else { index }, total),
+            percent: overall,
+            file_percent,
             done,
             cancelled,
             error,
-        });
+            skipped_count: 0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit(
+        &self,
+        current_file: Option<String>,
+        index: usize,
+        total: usize,
+        file_percent: Option<u8>,
+        done: bool,
+        cancelled: bool,
+        error: Option<String>,
+    ) {
+        (self.sink)(self.progress(current_file, index, total, file_percent, done, cancelled, error));
     }
 
     fn unregister(&self) {
         self.jobs.lock().unwrap().remove(&self.job_id);
     }
 
-    fn finish(&self, total: usize, failures: Vec<String>) {
+    fn finish(&self, total: usize, failures: Vec<String>, skipped: usize) {
         self.unregister();
         let error = (!failures.is_empty()).then(|| format!("{}건 실패 · {}", failures.len(), failures.join(" / ")));
-        self.emit(None, total, total, true, false, error);
+        (self.sink)(TransferProgress { skipped_count: skipped, ..self.progress(None, total, total, None, true, false, error) });
     }
 
     fn finish_cancelled(&self, index: usize, total: usize) {
         self.unregister();
-        self.emit(None, index, total, true, true, None);
+        self.emit(None, index, total, None, true, true, None);
     }
 
-    /// adb 1회 실행. 취소 신호가 오면 자식을 종료하고 `Cancelled`.
-    async fn run(&self, adb: &Path, args: &[String]) -> Step {
+    /// adb 1회 실행. stdout · stderr를 비동기 청크 스트림으로 읽어 `[NN%]` 진행 줄을 발행하고,
+    /// `size`가 있으면 대상 파일 크기를 주기 조회해 퍼센트를 함께 낸다(큰 값 우선 · 단조 증가).
+    /// 취소 신호가 오면 자식을 종료한 뒤 `Cancelled`.
+    #[allow(clippy::too_many_arguments)]
+    async fn run(
+        &self,
+        adb: &Path,
+        serial: &str,
+        args: &[String],
+        current_file: Option<String>,
+        index: usize,
+        total: usize,
+        size: Option<SizeSource>,
+    ) -> Step {
         let mut cancel = self.cancel.clone();
         if *cancel.borrow() {
             return Step::Cancelled;
@@ -619,28 +1142,70 @@ impl JobCtx {
         };
         self.pid.store(child.id().unwrap_or(0), Ordering::SeqCst);
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-        // stdout · stderr를 동시에 비워 한쪽 파이프가 차서 멈추는 일을 막는다.
-        let read_all = |pipe: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>| async move {
-            use tokio::io::AsyncReadExt;
-            let mut text = String::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_string(&mut text).await;
+        let throttle = Mutex::new(ProgressThrottle::new(0, PROGRESS_THROTTLE));
+        let last_pipe: Mutex<Option<Instant>> = Mutex::new(None);
+        let emit_pct = |pct: Option<u8>| {
+            if let Some(pct) = pct {
+                self.emit(current_file.clone(), index, total, Some(pct), false, false, None);
             }
-            text
         };
+        let on_percent = |pct: u8| emit_pct(throttle.lock().unwrap().offer(pct, Instant::now()));
+        let on_pipe_percent = |pct: u8| {
+            *last_pipe.lock().unwrap() = Some(Instant::now());
+            on_percent(pct);
+        };
+        // stdout · stderr를 동시에 비워 한쪽 파이프가 차서 멈추는 일을 막는다.
         let outputs = async {
+            let read_opt = |pipe: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>| async {
+                match pipe {
+                    Some(p) => drain_pipe(p, &on_pipe_percent).await,
+                    None => String::new(),
+                }
+            };
             let (out, err) = tokio::join!(
-                read_all(stdout.map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)),
-                read_all(stderr.map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)),
+                read_opt(stdout.map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)),
+                read_opt(stderr.map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)),
             );
-            format!("{}\n{}", out.trim(), err.trim())
+            format!("{}\n{}", err.trim(), out.trim())
+        };
+        // 주기 작업: 보류된 스로틀 값 발행 + 대상 파일 크기 조회. 전송 완료와 경합하므로 조회 중이어도 기다리지 않는다.
+        let ticker = async {
+            let interval = match &size {
+                Some(SizeSource::Remote { .. }) => UPLOAD_POLL,
+                _ => DOWNLOAD_POLL,
+            };
+            let mut tick = tokio::time::interval(interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                emit_pct(throttle.lock().unwrap().flush(Instant::now()));
+                let current = match &size {
+                    None => None,
+                    Some(SizeSource::Local { path, total }) => {
+                        std::fs::metadata(path).ok().map(|m| (m.len(), *total))
+                    }
+                    Some(SizeSource::Remote { path, total }) => {
+                        let pipe_fresh = last_pipe.lock().unwrap().is_some_and(|t| t.elapsed() < PIPE_FRESH);
+                        if pipe_fresh {
+                            None
+                        } else {
+                            remote_file_size(adb, serial, path, UPLOAD_POLL_TIMEOUT).await.map(|n| (n, *total))
+                        }
+                    }
+                };
+                if let Some(pct) = current.and_then(|(cur, total)| size_percent(cur, total)) {
+                    on_percent(pct);
+                }
+            }
         };
         let result = tokio::select! {
             r = async { let text = outputs.await; (child.wait().await, text) } => Some(r),
             _ = cancel.wait_for(|c| *c) => None,
+            () = ticker => None,
         };
         if result.is_none() {
             let _ = child.kill().await;
+            let _ = child.wait().await;
         }
         self.pid.store(0, Ordering::SeqCst);
         match result {
@@ -845,10 +1410,10 @@ drwxrws---  2 10315 1023  3452 2026-10-12 11:35 alarms\n";
 
     #[test]
     fn progress_percent_and_errors() {
-        assert_eq!(percent(0, 4), 0);
-        assert_eq!(percent(1, 3), 33);
-        assert_eq!(percent(4, 4), 100);
-        assert_eq!(percent(0, 0), 100);
+        assert_eq!(overall_percent(0, 0, 4), 0);
+        assert_eq!(overall_percent(1, 0, 3), 33);
+        assert_eq!(overall_percent(4, 0, 4), 100);
+        assert_eq!(overall_percent(0, 0, 0), 100);
         assert!(transfer_error("adb: error: failed to copy 'x' to '/sdcard/y': remote couldn't create file: Permission denied").starts_with("권한"));
         assert_eq!(transfer_error("\nadb: error: cannot stat 'C:\\x': No such file or directory"), "cannot stat 'C:\\x': No such file or directory");
         assert_eq!(transfer_error(""), "알 수 없는 오류");
@@ -865,6 +1430,351 @@ drwxrws---  2 10315 1023  3452 2026-10-12 11:35 alarms\n";
         let items = upload_items(&[file.to_string_lossy().to_string()]).unwrap();
         assert_eq!(items[0].1, file.file_name().unwrap().to_string_lossy());
         std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn parses_only_bracket_progress_and_keeps_filename_percent_as_text() {
+        assert_eq!(parse_adb_progress_percent("[  0%] /sdcard/Download/a.bin"), Some(0));
+        assert_eq!(parse_adb_progress_percent("[ 42%] /sdcard/Download/a [99%].bin"), Some(42));
+        assert_eq!(parse_adb_progress_percent("[100%] /sdcard/Download/a.bin"), Some(100));
+        assert_eq!(parse_adb_progress_percent("\x1b[K[ 55%] /sdcard/a.bin"), Some(55));
+        assert_eq!(parse_adb_progress_percent("[101%] /sdcard/a.bin"), None);
+        // 괄호형 퍼센트는 adb 진행 형식이 아니다(파일 이름 `세일 (50%).pdf` 오인 방지).
+        assert_eq!(parse_adb_progress_percent("(42%) /sdcard/a.bin"), None);
+        assert_eq!(parse_adb_progress_percent("serving: 'a.bin'  (~75%)"), None);
+        assert_eq!(parse_adb_progress_percent("/sdcard/Download/세일 (50%).pdf: 1 file pushed, 0 skipped. 3.1 MB/s"), None);
+        assert_eq!(parse_adb_progress_percent("adb: error: failed to copy '세일 (50%).pdf': Permission denied"), None);
+        assert_eq!(
+            parse_adb_progress_percent("/sdcard/a.bin: 1 file pushed, 0 skipped. 42.1 MB/s (1048576 bytes in 0.024s)"),
+            None
+        );
+        assert_eq!(parse_adb_progress_percent(""), None);
+    }
+
+    #[tokio::test]
+    async fn filename_percent_line_stays_in_error_tail() {
+        let payload = "adb: error: failed to copy 'C:\\x\\세일 (50%).pdf' to '/sdcard/세일 (50%).pdf': remote Permission denied\n";
+        let seen = Mutex::new(Vec::new());
+        let tail = drain_pipe(std::io::Cursor::new(payload.as_bytes().to_vec()), |pct| seen.lock().unwrap().push(pct)).await;
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(transfer_error(&tail).starts_with("권한"), "{tail}");
+    }
+
+    #[test]
+    fn size_percent_caps_at_99_and_skips_unknown_total() {
+        assert_eq!(size_percent(0, 1000), Some(0));
+        assert_eq!(size_percent(500, 1000), Some(50));
+        assert_eq!(size_percent(999, 1000), Some(99));
+        assert_eq!(size_percent(1000, 1000), Some(99));
+        assert_eq!(size_percent(5000, 1000), Some(99));
+        assert_eq!(size_percent(10, 0), None);
+        assert_eq!(size_percent(u64::MAX / 2, u64::MAX), Some(49));
+    }
+
+    #[test]
+    fn progress_throttle_is_monotonic_and_keeps_latest_held_value() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut throttle = ProgressThrottle::new(0, Duration::from_millis(100));
+        assert_eq!(throttle.offer(0, t0), None);
+        assert_eq!(throttle.offer(10, ms(5)), Some(10));
+        // 간격 안의 값은 보류한다.
+        assert_eq!(throttle.offer(20, ms(50)), None);
+        assert_eq!(throttle.offer(25, ms(60)), None);
+        // 역행 값은 보류 값을 낮추지 않는다.
+        assert_eq!(throttle.offer(15, ms(70)), None);
+        // 새 입력 없이도 간격이 지나면 보류된 최신 값(25)을 발행한다.
+        assert_eq!(throttle.flush(ms(90)), None);
+        assert_eq!(throttle.flush(ms(110)), Some(25));
+        assert_eq!(throttle.flush(ms(400)), None);
+        // 발행 값보다 작거나 같은 값은 무시한다(단조 증가).
+        assert_eq!(throttle.offer(25, ms(500)), None);
+        assert_eq!(throttle.offer(12, ms(600)), None);
+        assert_eq!(throttle.offer(30, ms(700)), Some(30));
+        // 100%는 간격 안에서도 즉시 발행한다.
+        assert_eq!(throttle.offer(100, ms(710)), Some(100));
+        assert_eq!(throttle.offer(100, ms(900)), None);
+    }
+
+    #[tokio::test]
+    async fn drain_pipe_streams_cr_lf_progress_and_caps_tail_memory() {
+        let mut payload = String::new();
+        for i in 0..=100u8 {
+            payload.push_str(&format!("[{:3}%] /sdcard/big.bin\r", i));
+        }
+        for i in 0..60 {
+            payload.push_str(&format!("noise line {i}\n"));
+        }
+        payload.push_str("adb: error: No space left on device\n");
+        let seen = Mutex::new(Vec::new());
+        let tail = drain_pipe(std::io::Cursor::new(payload.into_bytes()), |pct| {
+            seen.lock().unwrap().push(pct);
+        })
+        .await;
+        assert_eq!(seen.lock().unwrap().len(), 101);
+        assert_eq!(seen.lock().unwrap()[0], 0);
+        assert_eq!(seen.lock().unwrap()[100], 100);
+        assert!(tail.lines().count() <= MAX_TAIL_LINES);
+        assert_eq!(transfer_error(&tail), "저장 공간이 부족합니다");
+    }
+
+    /// 경로 → 종류. 대소문자 무시(폰 저장소와 같음).
+    struct MockProbe {
+        existing: Vec<(String, RemoteKind)>,
+    }
+
+    impl MockProbe {
+        fn files(paths: &[&str]) -> Self {
+            Self { existing: paths.iter().map(|p| (p.to_string(), RemoteKind::File)).collect() }
+        }
+    }
+
+    impl RemoteProbe for MockProbe {
+        async fn kind(&self, path: &str) -> Result<Option<RemoteKind>, String> {
+            Ok(self.existing.iter().find(|(e, _)| e.eq_ignore_ascii_case(path)).map(|(_, k)| *k))
+        }
+        async fn list_names(&self, dir: &str) -> Vec<String> {
+            let prefix = format!("{dir}/");
+            self.existing
+                .iter()
+                .filter_map(|(p, _)| p.strip_prefix(&prefix))
+                .filter(|rest| !rest.contains('/'))
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    const TMP: &str = ".miru_upload_JOB_0.tmp";
+
+    #[tokio::test]
+    async fn upload_conflict_policies_and_cancel_cleanup_guard() {
+        let probe = MockProbe::files(&["/sdcard/Download/photo.jpg", "/sdcard/Download/PHOTO (1).JPG", "/sdcard/Download/.env"]);
+        let dir = "/sdcard/Download";
+        let resolve = |name: &'static str, policy| resolve_upload_target(&probe, dir, name, false, policy, TMP);
+        // 1) 충돌 없음 → 원래 이름 · created_new=true(취소 시 정리)
+        assert_eq!(
+            resolve("new.txt", ConflictPolicy::Rename).await.unwrap(),
+            UploadTarget::Transfer {
+                remote_path: "/sdcard/Download/new.txt".into(),
+                display_name: "new.txt".into(),
+                created_new: true,
+                replace: None,
+            }
+        );
+        assert!(should_cleanup_remote_on_cancel(true));
+
+        // 2) Rename(기본): photo.jpg · PHOTO (1).JPG 모두 존재 → photo (2).jpg
+        assert_eq!(
+            resolve("photo.jpg", ConflictPolicy::Rename).await.unwrap(),
+            UploadTarget::Transfer {
+                remote_path: "/sdcard/Download/photo (2).jpg".into(),
+                display_name: "photo (2).jpg".into(),
+                created_new: true,
+                replace: None,
+            }
+        );
+        assert_eq!(
+            resolve(".env", ConflictPolicy::Rename).await.unwrap(),
+            UploadTarget::Transfer {
+                remote_path: "/sdcard/Download/.env (1)".into(),
+                display_name: ".env (1)".into(),
+                created_new: true,
+                replace: None,
+            }
+        );
+
+        // 3) Overwrite: 같은 폴더 임시 파일로 보내고 성공 시 기존 경로로 교체. 기존 경로는 push 대상이 아니다.
+        assert_eq!(
+            resolve("photo.jpg", ConflictPolicy::Overwrite).await.unwrap(),
+            UploadTarget::Transfer {
+                remote_path: format!("/sdcard/Download/{TMP}"),
+                display_name: "photo.jpg".into(),
+                created_new: true,
+                replace: Some("/sdcard/Download/photo.jpg".into()),
+            }
+        );
+        assert!(!should_cleanup_remote_on_cancel(false));
+
+        // 4) Overwrite라도 기존 파일이 없으면 원래 경로로 바로 보낸다.
+        assert_eq!(
+            resolve("absent.jpg", ConflictPolicy::Overwrite).await.unwrap(),
+            UploadTarget::Transfer {
+                remote_path: "/sdcard/Download/absent.jpg".into(),
+                display_name: "absent.jpg".into(),
+                created_new: true,
+                replace: None,
+            }
+        );
+
+        // 5) Skip: 기존 파일 건너뜀
+        assert!(matches!(
+            resolve("photo.jpg", ConflictPolicy::Skip).await.unwrap(),
+            UploadTarget::Skip { reason } if reason.contains("같은 이름")
+        ));
+        assert_eq!(upload_temp_name("AbC123", 4), ".miru_upload_AbC123_4.tmp");
+    }
+
+    #[tokio::test]
+    async fn overwrite_rejects_folder_file_type_mismatch() {
+        let probe = MockProbe {
+            existing: vec![("/sdcard/Download/Album".into(), RemoteKind::Dir), ("/sdcard/Download/a.txt".into(), RemoteKind::File)],
+        };
+        let dir = "/sdcard/Download";
+        // 폰 폴더 위에 PC 파일 덮어쓰기 → 거부(폴더 안으로 들어가는 것 방지)
+        let err = resolve_upload_target(&probe, dir, "Album", false, ConflictPolicy::Overwrite, TMP).await.unwrap_err();
+        assert!(err.contains("폴더가 있어"), "{err}");
+        // PC 폴더를 기존 폴더 · 파일 위에 덮어쓰기 → 거부(`Album/Album` 중첩 방지)
+        for name in ["Album", "a.txt"] {
+            let err = resolve_upload_target(&probe, dir, name, true, ConflictPolicy::Overwrite, TMP).await.unwrap_err();
+            assert!(err.contains("폴더는 덮어쓸 수 없습니다"), "{err}");
+        }
+        // 새 이름 · 건너뛰기는 폴더도 그대로 동작한다.
+        assert!(matches!(
+            resolve_upload_target(&probe, dir, "Album", true, ConflictPolicy::Rename, TMP).await.unwrap(),
+            UploadTarget::Transfer { ref remote_path, replace: None, .. } if remote_path == "/sdcard/Download/Album (1)"
+        ));
+        assert!(matches!(
+            resolve_upload_target(&probe, dir, "Album", true, ConflictPolicy::Skip, TMP).await.unwrap(),
+            UploadTarget::Skip { .. }
+        ));
+    }
+
+    /// 폰 조작을 기록하고 push 결과를 정해 둔 모의 구현.
+    struct FakeOps {
+        push_result: Step,
+        replace_result: Result<(), String>,
+        log: Mutex<Vec<String>>,
+    }
+
+    impl FakeOps {
+        fn new(push_result: Step) -> Self {
+            Self { push_result, replace_result: Ok(()), log: Mutex::new(Vec::new()) }
+        }
+        fn log(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
+    }
+
+    impl UploadOps for FakeOps {
+        async fn push(&self, _local: &Path, remote: &str, _display_name: &str, index: usize) -> Step {
+            self.log.lock().unwrap().push(format!("push#{index} {remote}"));
+            self.push_result.clone()
+        }
+        async fn replace(&self, tmp: &str, dest: &str) -> Result<(), String> {
+            self.log.lock().unwrap().push(format!("mv -f -- {tmp} {dest}"));
+            self.replace_result.clone()
+        }
+        async fn remove(&self, path: &str, recursive: bool) {
+            self.log.lock().unwrap().push(format!("rm {} -- {path}", if recursive { "-rf" } else { "-f" }));
+        }
+    }
+
+    fn local_file(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("miru-ut-{}-{tag}.bin", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn overwrite_uploads_to_temp_then_mv_and_never_touches_original_on_cancel_or_failure() {
+        let probe = MockProbe::files(&["/sdcard/Download/photo.jpg"]);
+        let local = local_file("ow");
+        let items = || vec![(local.clone(), "photo.jpg".to_string())];
+        let tmp = "/sdcard/Download/.miru_upload_JOB_0.tmp";
+        let original = "/sdcard/Download/photo.jpg";
+
+        // 성공: 임시 파일로 push → mv -f로 교체
+        let ops = FakeOps::new(Step::Done);
+        let out = run_uploads(&probe, &ops, items(), "/sdcard/Download", ConflictPolicy::Overwrite, "JOB", || false).await;
+        assert_eq!(out, UploadOutcome::default());
+        assert_eq!(ops.log(), vec![format!("push#0 {tmp}"), format!("mv -f -- {tmp} {original}")]);
+
+        // 취소: 임시 파일만 rm -f, 원본 경로를 이름으로 쓰는 명령 없음
+        let ops = FakeOps::new(Step::Cancelled);
+        let out = run_uploads(&probe, &ops, items(), "/sdcard/Download", ConflictPolicy::Overwrite, "JOB", || false).await;
+        assert_eq!(out.cancelled_at, Some(0));
+        assert_eq!(ops.log(), vec![format!("push#0 {tmp}"), format!("rm -f -- {tmp}")]);
+        assert!(ops.log().iter().all(|c| !c.ends_with(original)), "원본 경로 조작 금지: {:?}", ops.log());
+
+        // push 실패: 임시 파일만 정리 · 실패 1건
+        let ops = FakeOps::new(Step::Failed("No space left".into()));
+        let out = run_uploads(&probe, &ops, items(), "/sdcard/Download", ConflictPolicy::Overwrite, "JOB", || false).await;
+        assert_eq!(out.failures.len(), 1);
+        assert_eq!(ops.log(), vec![format!("push#0 {tmp}"), format!("rm -f -- {tmp}")]);
+
+        // mv 실패: 임시 파일 정리 · 기존 파일 유지 안내
+        let ops = FakeOps { replace_result: Err("Read-only file system".into()), ..FakeOps::new(Step::Done) };
+        let out = run_uploads(&probe, &ops, items(), "/sdcard/Download", ConflictPolicy::Overwrite, "JOB", || false).await;
+        assert_eq!(out.failures.len(), 1);
+        assert!(out.failures[0].contains("기존 파일 유지"), "{:?}", out.failures);
+        assert_eq!(
+            ops.log(),
+            vec![format!("push#0 {tmp}"), format!("mv -f -- {tmp} {original}"), format!("rm -f -- {tmp}")]
+        );
+
+        // 새 경로(충돌 없음) 취소는 그 경로를 rm -rf로 정리한다.
+        let ops = FakeOps::new(Step::Cancelled);
+        let fresh = vec![(local.clone(), "fresh.bin".to_string())];
+        run_uploads(&probe, &ops, fresh, "/sdcard/Download", ConflictPolicy::Overwrite, "JOB", || false).await;
+        assert_eq!(ops.log(), vec!["push#0 /sdcard/Download/fresh.bin".to_string(), "rm -rf -- /sdcard/Download/fresh.bin".to_string()]);
+        std::fs::remove_file(&local).unwrap();
+    }
+
+    #[tokio::test]
+    async fn skip_is_counted_separately_from_failures() {
+        let probe = MockProbe {
+            existing: vec![("/sdcard/Download/a.txt".into(), RemoteKind::File), ("/sdcard/Download/Album".into(), RemoteKind::Dir)],
+        };
+        let (a, b) = (local_file("skip-a"), local_file("skip-b"));
+        let items = vec![(a.clone(), "a.txt".to_string()), (b.clone(), "b.txt".to_string())];
+        let ops = FakeOps::new(Step::Done);
+        let out = run_uploads(&probe, &ops, items, "/sdcard/Download", ConflictPolicy::Skip, "JOB", || false).await;
+        assert_eq!(out, UploadOutcome { failures: Vec::new(), skipped: 1, cancelled_at: None });
+        assert_eq!(ops.log(), vec!["push#1 /sdcard/Download/b.txt".to_string()]);
+
+        // 덮어쓰기에서 폴더 충돌 거부는 건너뜀이 아니라 실패로 집계한다.
+        let items = vec![(a.clone(), "Album".to_string())];
+        let ops = FakeOps::new(Step::Done);
+        let out = run_uploads(&probe, &ops, items, "/sdcard/Download", ConflictPolicy::Overwrite, "JOB", || false).await;
+        assert_eq!((out.failures.len(), out.skipped), (1, 0));
+        assert!(out.failures[0].starts_with("Album: 폰에 같은 이름의 폴더"), "{:?}", out.failures);
+        assert!(ops.log().is_empty());
+
+        // 완료 이벤트: skippedCount 필드 · 오류 없음
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = JobCtx {
+            sink: Arc::new(move |p| tx.send(p).unwrap()),
+            job_id: "JOB".into(),
+            kind: TransferKind::Upload,
+            cancel: watch::channel(false).1,
+            pid: Arc::new(AtomicU32::new(0)),
+            jobs: Arc::default(),
+        };
+        ctx.finish(2, Vec::new(), 1);
+        let done = rx.recv().unwrap();
+        assert_eq!((done.done, done.error.clone(), done.skipped_count, done.percent), (true, None, 1, 100));
+        assert_eq!(serde_json::to_value(&done).unwrap()["skippedCount"], 1);
+        std::fs::remove_file(&a).unwrap();
+        std::fs::remove_file(&b).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_size_poll_reports_intermediate_percent_while_file_grows() {
+        // PC 대상 파일이 자라는 동안 크기 조회 값이 0 < pct < 100으로 나오는지(다운로드 진행 산출 경로).
+        let path = std::env::temp_dir().join(format!("miru-ut-{}-grow.bin", std::process::id()));
+        let total = 4u64 * 1024 * 1024;
+        let mut seen = Vec::new();
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&path).unwrap();
+            for _ in 0..4 {
+                f.write_all(&vec![0u8; 1024 * 1024]).unwrap();
+                f.flush().unwrap();
+                seen.push(size_percent(std::fs::metadata(&path).unwrap().len(), total).unwrap());
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(seen, vec![25, 50, 75, 99]);
     }
 
     // ---- 실기기 (공유 adb 서버 · /sdcard/Download/.miru_test_tmp 생성 후 삭제) ----
@@ -915,21 +1825,36 @@ drwxrws---  2 10315 1023  3452 2026-10-12 11:35 alarms\n";
         std::fs::write(&file, "미루 시험 파일\n").unwrap();
         let jobs = TransferJobs::default();
         let (tx, mut rx) = sink();
-        jobs.start_upload(tx.clone(), adb.to_path_buf(), serial.into(), &[file.to_string_lossy().to_string()], &p2)?;
+        jobs.start_upload(
+            tx.clone(),
+            adb.to_path_buf(),
+            serial.into(),
+            &[file.to_string_lossy().to_string()],
+            &p2,
+            ConflictPolicy::Skip,
+        )?;
         let (done, seen) = wait_done(&mut rx).await;
         assert_eq!((done.error.clone(), done.percent, done.cancelled), (None, 100, false), "{done:?}");
         assert_eq!(seen[0].current_file.as_deref(), Some("업로드 테스트 it's.txt"));
         let uploaded = list(adb, serial, &p2).await?;
         assert_eq!((uploaded[0].name.as_str(), uploaded[0].size), ("업로드 테스트 it's.txt", "미루 시험 파일\n".len() as u64));
-        jobs.start_upload(tx.clone(), adb.to_path_buf(), serial.into(), &[file.to_string_lossy().to_string()], &p2)?;
-        assert!(wait_done(&mut rx).await.0.error.unwrap_or_default().contains("같은 이름"));
+        jobs.start_upload(
+            tx.clone(),
+            adb.to_path_buf(),
+            serial.into(),
+            &[file.to_string_lossy().to_string()],
+            &p2,
+            ConflictPolicy::Skip,
+        )?;
+        let skipped = wait_done(&mut rx).await.0;
+        assert_eq!((skipped.error, skipped.skipped_count), (None, 1));
 
         // 다운로드 → 같은 이름은 `(1)`로 받기
         let out = local.join("받기");
         std::fs::create_dir_all(&out).unwrap();
         let remote = uploaded[0].path.clone();
         for expect in ["업로드 테스트 it's.txt", "업로드 테스트 it's (1).txt"] {
-            jobs.start_download(tx.clone(), adb.to_path_buf(), serial.into(), &[remote.clone()], &out.to_string_lossy())?;
+            jobs.start_download(tx.clone(), adb.to_path_buf(), serial.into(), std::slice::from_ref(&remote), &out.to_string_lossy())?;
             let (done, _) = wait_done(&mut rx).await;
             assert_eq!(done.error, None);
             assert_eq!(std::fs::read_to_string(out.join(expect)).unwrap(), "미루 시험 파일\n");
@@ -938,7 +1863,14 @@ drwxrws---  2 10315 1023  3452 2026-10-12 11:35 alarms\n";
         // 취소: 큰 파일 업로드 시작 직후 취소 → 취소 이벤트 · 폰 부분 파일 삭제
         let big = local.join("big.bin");
         std::fs::write(&big, vec![0u8; 64 * 1024 * 1024]).unwrap();
-        let job = jobs.start_upload(tx.clone(), adb.to_path_buf(), serial.into(), &[big.to_string_lossy().to_string()], base)?;
+        let job = jobs.start_upload(
+            tx.clone(),
+            adb.to_path_buf(),
+            serial.into(),
+            &[big.to_string_lossy().to_string()],
+            base,
+            ConflictPolicy::Rename,
+        )?;
         // 파일 시작 이벤트 후 push가 실행될 시간(약 0.3초)을 두고 취소한다.
         let started = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("시작 이벤트").unwrap();
         assert!(!started.done);
@@ -948,6 +1880,55 @@ drwxrws---  2 10315 1023  3452 2026-10-12 11:35 alarms\n";
         assert!(done.cancelled, "{done:?}");
         assert!(!jobs.cancel(&job), "끝난 작업은 취소 대상 아님");
         assert!(!exists(adb, serial, &join(base, "big.bin")).await?, "취소 후 부분 업로드 파일 잔존");
+
+        // 실시간 %: 큰 파일 업로드 · 다운로드 중 0 < 파일 퍼센트 < 100 이벤트 수신
+        let intermediate = |seen: &[TransferProgress]| {
+            seen.iter().filter(|p| !p.done && p.file_percent.is_some_and(|f| f > 0 && f < 100)).count()
+        };
+        jobs.start_upload(tx.clone(), adb.to_path_buf(), serial.into(), &[big.to_string_lossy().to_string()], base, ConflictPolicy::Rename)?;
+        let (done, seen) = wait_done(&mut rx).await;
+        assert_eq!(done.error, None);
+        println!("업로드 중간 % 이벤트 {}건", intermediate(&seen));
+        assert!(intermediate(&seen) > 0, "업로드 중간 % 미수신");
+        let remote_big = join(base, "big.bin");
+        let down = local.join("받기2");
+        std::fs::create_dir_all(&down).unwrap();
+        jobs.start_download(tx.clone(), adb.to_path_buf(), serial.into(), std::slice::from_ref(&remote_big), &down.to_string_lossy())?;
+        let (done, seen) = wait_done(&mut rx).await;
+        assert_eq!(done.error, None);
+        println!("다운로드 중간 % 이벤트 {}건", intermediate(&seen));
+        assert!(intermediate(&seen) > 0, "다운로드 중간 % 미수신");
+
+        // 덮어쓰기 취소: 기존 원본 크기 · 내용(md5) 무손상 · 임시 파일 미잔존
+        let md5 = |path: String| async move {
+            shell(adb, serial, &format!("md5sum -- {}", shell_quote(&path)), SHELL_TIMEOUT).await.map(|o| o.stdout)
+        };
+        let before = md5(remote_big.clone()).await?;
+        let other = local.join("big.bin.other");
+        std::fs::create_dir_all(&other).unwrap();
+        let replacement = other.join("big.bin");
+        std::fs::write(&replacement, vec![0x5Au8; 64 * 1024 * 1024]).unwrap();
+        let job = jobs.start_upload(
+            tx.clone(),
+            adb.to_path_buf(),
+            serial.into(),
+            &[replacement.to_string_lossy().to_string()],
+            base,
+            ConflictPolicy::Overwrite,
+        )?;
+        let started = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("시작 이벤트").unwrap();
+        assert!(!started.done);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(jobs.cancel(&job), "취소 전에 덮어쓰기가 끝남");
+        let (done, _) = wait_done(&mut rx).await;
+        assert!(done.cancelled, "{done:?}");
+        let after = md5(remote_big.clone()).await?;
+        assert_eq!(before, after, "덮어쓰기 취소 후 원본 내용 변경");
+        let names: Vec<String> = list(adb, serial, base).await?.into_iter().map(|e| e.name).collect();
+        assert!(names.iter().all(|n| !n.starts_with(".miru_upload_")), "임시 파일 잔존: {names:?}");
+        let size = list(adb, serial, base).await?.into_iter().find(|e| e.name == "big.bin").map(|e| e.size);
+        assert_eq!(size, Some(64 * 1024 * 1024));
+        println!("덮어쓰기 취소 후 원본 md5 · 크기 동일, 임시 파일 없음");
 
         assert!(delete(adb, serial, &["/sdcard".into()]).await.is_err());
         Ok(())

@@ -98,6 +98,7 @@ pub fn run() {
             commands::start_qr_pairing,
             commands::cancel_qr_pairing,
             commands::manual_pair_connect,
+            commands::reconnect_recent_wireless_device,
             commands::disconnect_device,
             commands::remove_recent_wireless_device,
             commands::fs_list,

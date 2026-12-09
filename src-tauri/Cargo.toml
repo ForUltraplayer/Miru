@@ -1,6 +1,6 @@
 [package]
 name = "miru"
-version = "0.1.0"
+version = "0.1.1"
 description = "Lightweight Korean launcher for the stock scrcpy"
 license = "Apache-2.0"
 repository = "https://github.com/ForUltraplayer/Miru"
@@ -32,6 +32,7 @@ base64 = "0.23"
 windows-sys = { version = "0.60", features = [
     "Win32_Foundation",
     "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Accessibility",
     "Win32_UI_WindowsAndMessaging",

@@ -17,6 +17,9 @@ pub const MAX_RECENT_WIRELESS: usize = 5;
 pub struct RecentWirelessDevice {
     pub addr: String,
     pub model: Option<String>,
+    /// 폰 `ro.serialno`. 무선 디버깅 포트(또는 IP) 변경 시 `adb mdns services`에서 같은 기기를 찾는 데 쓴다.
+    #[serde(default)]
+    pub hardware_serial: Option<String>,
     /// Unix 시각(초).
     pub last_connected_at: u64,
 }
@@ -79,20 +82,37 @@ impl AppConfig {
         self
     }
 
-    /// 맨 앞에 기록하고 최대 5개로 자른다. 같은 IP(host) 항목은 교체한다
-    /// (무선 디버깅 연결 포트는 켤 때마다 바뀌므로 IP 기준으로 한 기기를 하나만 남김).
-    /// 새 모델명을 모르면 이전 항목의 모델명을 유지한다.
-    pub fn record_recent_wireless(&mut self, addr: &str, model: Option<String>, now: u64) {
+    /// 맨 앞에 기록하고 최대 5개로 자른다. 같은 `hardware_serial` 또는 같은 IP(host) 항목은 교체한다
+    /// (무선 디버깅 연결 포트는 켤 때마다 바뀌므로 한 기기를 하나만 남김).
+    /// 새 모델명 · 하드웨어 시리얼을 모르면 이전 항목의 값을 유지한다.
+    pub fn record_recent_wireless(
+        &mut self,
+        addr: &str,
+        model: Option<String>,
+        hardware_serial: Option<String>,
+        now: u64,
+    ) {
         let host = addr_host(addr);
-        let previous_model = self
+        let hw_clean = hardware_serial.filter(|s| !s.is_empty());
+        let previous = self
             .recent_wireless_devices
             .iter()
-            .find(|d| addr_host(&d.addr) == host)
-            .and_then(|d| d.model.clone());
-        self.recent_wireless_devices.retain(|d| addr_host(&d.addr) != host);
+            .find(|d| hw_clean.as_deref().is_some_and(|hw| d.hardware_serial.as_deref() == Some(hw)))
+            .or_else(|| self.recent_wireless_devices.iter().find(|d| addr_host(&d.addr) == host));
+        let previous_model = previous.and_then(|d| d.model.clone());
+        let previous_hw = previous.and_then(|d| d.hardware_serial.clone());
+        let final_hw = hw_clean.or(previous_hw);
+        self.recent_wireless_devices.retain(|d| {
+            !(final_hw.as_deref().is_some_and(|hw| d.hardware_serial.as_deref() == Some(hw)) || addr_host(&d.addr) == host)
+        });
         self.recent_wireless_devices.insert(
             0,
-            RecentWirelessDevice { addr: addr.to_string(), model: model.or(previous_model), last_connected_at: now },
+            RecentWirelessDevice {
+                addr: addr.to_string(),
+                model: model.or(previous_model),
+                hardware_serial: final_hw,
+                last_connected_at: now,
+            },
         );
         self.recent_wireless_devices.truncate(MAX_RECENT_WIRELESS);
     }
@@ -301,22 +321,29 @@ mod tests {
     }
 
     #[test]
-    fn recent_wireless_keeps_five_newest_and_dedupes_by_ip() {
+    fn recent_wireless_keeps_five_newest_and_dedupes_by_ip_and_hardware_serial() {
         let mut c = AppConfig::default();
         for i in 1..=7u64 {
-            c.record_recent_wireless(&format!("192.168.0.{i}:4000{i}"), Some(format!("M{i}")), i);
+            c.record_recent_wireless(&format!("192.0.2.{i}:4000{i}"), Some(format!("M{i}")), Some(format!("TESTSERIAL00{i}")), i);
         }
         let addrs: Vec<&str> = c.recent_wireless_devices.iter().map(|d| d.addr.as_str()).collect();
-        assert_eq!(addrs, ["192.168.0.7:40007", "192.168.0.6:40006", "192.168.0.5:40005", "192.168.0.4:40004", "192.168.0.3:40003"]);
-        // 같은 IP · 다른 포트로 재연결: 맨 앞으로 이동 · 개수 유지 · 모델명 모르면 이전 값 유지
-        c.record_recent_wireless("192.168.0.4:41999", None, 100);
+        assert_eq!(addrs, ["192.0.2.7:40007", "192.0.2.6:40006", "192.0.2.5:40005", "192.0.2.4:40004", "192.0.2.3:40003"]);
+        // 같은 IP · 다른 포트로 재연결: 맨 앞으로 이동 · 개수 유지 · 모델명/하드웨어 시리얼 모르면 이전 값 유지
+        c.record_recent_wireless("192.0.2.4:41999", None, None, 100);
         assert_eq!(c.recent_wireless_devices.len(), 5);
-        assert_eq!(c.recent_wireless_devices[0].addr, "192.168.0.4:41999");
+        assert_eq!(c.recent_wireless_devices[0].addr, "192.0.2.4:41999");
         assert_eq!(c.recent_wireless_devices[0].model.as_deref(), Some("M4"));
+        assert_eq!(c.recent_wireless_devices[0].hardware_serial.as_deref(), Some("TESTSERIAL004"));
         assert_eq!(c.recent_wireless_devices[0].last_connected_at, 100);
-        assert_eq!(c.recent_wireless_devices.iter().filter(|d| d.addr.starts_with("192.168.0.4:")).count(), 1);
-        assert!(c.remove_recent_wireless("192.168.0.4:41999"));
-        assert!(!c.remove_recent_wireless("192.168.0.4:41999"));
+        assert_eq!(c.recent_wireless_devices.iter().filter(|d| d.addr.starts_with("192.0.2.4:")).count(), 1);
+        // 같은 hardware_serial이 새 IP와 새 포트로 재연결되면 기존 항목을 교체한다
+        c.record_recent_wireless("192.0.2.99:45555", None, Some("TESTSERIAL004".into()), 200);
+        assert_eq!(c.recent_wireless_devices.len(), 5);
+        assert_eq!(c.recent_wireless_devices[0].addr, "192.0.2.99:45555");
+        assert_eq!(c.recent_wireless_devices[0].model.as_deref(), Some("M4"));
+        assert!(!c.recent_wireless_devices.iter().any(|d| d.addr == "192.0.2.4:41999"));
+        assert!(c.remove_recent_wireless("192.0.2.99:45555"));
+        assert!(!c.remove_recent_wireless("192.0.2.99:45555"));
         assert_eq!(c.recent_wireless_devices.len(), 4);
     }
 
@@ -324,23 +351,28 @@ mod tests {
     fn recent_wireless_roundtrip_and_overlong_list_truncated_on_load() {
         let store = temp_store("recent");
         let mut c = AppConfig::default();
-        c.record_recent_wireless("10.0.0.2:5555", Some("DemoPhone".into()), 1_765_000_000);
+        c.record_recent_wireless("192.0.2.2:5555", Some("DemoPhone".into()), Some("TESTSERIAL001".into()), 1_765_000_000);
         store.save(&c).unwrap();
         let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(store.path()).unwrap()).unwrap();
         assert_eq!(v["recentWirelessDevices"][0]["lastConnectedAt"], 1_765_000_000u64);
+        assert_eq!(v["recentWirelessDevices"][0]["hardwareSerial"], "TESTSERIAL001");
         assert_eq!(store.load(), c);
+        // v0.1.0 형식(hardwareSerial 필드 없음)도 오류 · .bak 없이 하위 호환 로드된다
         let many: Vec<String> = (1..=8)
-            .map(|i| format!(r#"{{"addr":"10.0.0.{i}:5555","model":null,"lastConnectedAt":{i}}}"#))
+            .map(|i| format!(r#"{{"addr":"192.0.2.{i}:5555","model":null,"lastConnectedAt":{i}}}"#))
             .collect();
         fs::write(store.path(), format!(r#"{{"recentWirelessDevices":[{}]}}"#, many.join(","))).unwrap();
-        assert_eq!(store.load().recent_wireless_devices.len(), MAX_RECENT_WIRELESS);
+        let loaded = store.load();
+        assert_eq!(loaded.recent_wireless_devices.len(), MAX_RECENT_WIRELESS);
+        assert!(loaded.recent_wireless_devices.iter().all(|d| d.hardware_serial.is_none()));
+        assert!(!store.path().with_extension("json.bak").exists());
         let _ = fs::remove_dir_all(store.path().parent().unwrap());
     }
 
     #[test]
     fn ui_save_keeps_backend_recent_list() {
         let mut current = AppConfig::default();
-        current.record_recent_wireless("192.168.0.9:37000", None, 5);
+        current.record_recent_wireless("192.0.2.9:37000", None, Some("TESTSERIAL001".into()), 5);
         // 화면은 기동 시 읽은(최근 기기 없는) 설정에 토글만 바꿔 보낸다
         let incoming = AppConfig { always_on_top: true, ..AppConfig::default() };
         let merged = incoming.with_backend_fields_from(&current);

@@ -6,7 +6,7 @@
 
 | 항목 | 내용 |
 |---|---|
-| 버전 | 0.1.0 |
+| 버전 | 0.1.1 |
 | 대상 OS | Windows 10/11 x64 |
 | 미러링 엔진 | 순정 scrcpy 5.0.1 · adb 37.0.1(무수정 번들) |
 | 미러링 창 | scrcpy 별도 창(Miru는 제어창 · 시스템 트레이) |
@@ -18,13 +18,13 @@
 |---|---|---|
 | 기기 | USB · 무선 자동 감지 | `adb track-devices` 실시간 감시 · 같은 폰 무선 중복 행 1개로 통합 |
 | 무선 연결 | QR 무선 페어링 | 폰 `QR 코드로 기기 페어링` 스캔 → 자동 pair · connect |
-| 무선 연결 | 수동 연결 | 6자리 페어링 코드 · `IP:포트` 입력(QR 실패 망 대응) · 최근 무선 기기 다시 연결 |
+| 무선 연결 | 수동 연결 | 6자리 페어링 코드 · `IP:포트` 입력(QR 실패 망 대응) · 최근 무선 기기 재연결(포트 변경 시 mDNS 자동 복구) |
 | 미러링 | 원클릭 미러링 | 기기별 scrcpy 창 독립 실행 · 해상도 · FPS · 비트레이트 설정 |
 | 미러링 | 폰 화면 자동 끄기 | 미러링 시작 시 폰 화면 OFF · 종료 후에도 OFF 유지(기본 ON) |
 | 한글 입력 | 한글 입력 보조 | UHID 물리 키보드 모드 + 미러링 창 진입 시 Windows 입력기 영문 자동 전환 |
-| 한글 입력 | PC 한/영 키 | 미러링 창 활성 시 PC 한/영 키 → 폰 Shift+Space 변환(설정 OFF 가능) |
+| 한글 입력 | PC 한/영 키 | 미러링 창 활성 시 PC · 원격 데스크톱 한/영 키 → 폰 Shift+Space 변환(설정 OFF 가능) |
 | 파일 탐색기 | 폰 저장소 탐색 | `/sdcard` 한정 · 즐겨찾기(Download · DCIM/Camera · Pictures · Documents) |
-| 파일 탐색기 | 전송 · 조작 | 업로드(파일 선택 · 드래그 앤 드롭) · 다운로드 · 새 폴더 · 이름 변경 · 삭제 확인 · 전송 취소 |
+| 파일 탐색기 | 전송 · 조작 | 업로드(파일 선택 · 드래그 앤 드롭 · 충돌 선택) · 다운로드 · 파일 크기 기반 % 진행률 · 새 폴더 · 이름 변경 · 삭제 · 취소 |
 | 파일 탐색기 | 보기 | 파일 종류별 아이콘 · 이미지 썸네일(jpg · png · webp · gif · bmp, 20MiB 이하) · 썸네일 클릭 시 확대 미리보기 |
 | 앱 운영 | 시스템 트레이 | 창 닫기 시 트레이 최소화(기본 ON) · 트레이 메뉴 미러링 시작/종료(최대 5대) · 종료 |
 
@@ -34,8 +34,8 @@
 
 | 방식 | 파일 | 비고 |
 |---|---|---|
-| 설치본 | `Miru_0.1.0_x64-setup.exe` | 현재 사용자 설치(관리자 권한 불필요) · 한국어/영어 설치 화면 |
-| 포터블 | `Miru_0.1.0_x64-portable.zip` | 압축 해제 후 `miru.exe` 실행 · `miru.exe`와 `resources\bin` 폴더 위치 유지 |
+| 설치본 | `Miru_0.1.1_x64-setup.exe` | 현재 사용자 설치(관리자 권한 불필요) · 한국어/영어 설치 화면 |
+| 포터블 | `Miru_0.1.1_x64-portable.zip` | 압축 해제 후 `miru.exe` 실행 · `miru.exe`와 `resources\bin` 폴더 위치 유지 |
 
 | 요구 사항 | 내용 |
 |---|---|
@@ -44,7 +44,9 @@
 | 설정 파일 | `%APPDATA%\Miru\config.json`(포터블도 동일) |
 
 - 첫 QR 페어링 시 Windows 방화벽 경고가 뜨면 `miru.exe` 허용이 필요함(거부 시 QR 대기 시간 초과 → 수동 연결 사용)
-- 설치본 업데이트 · 제거 시 실행 중인 Miru가 종료될 수 있음
+- 설치본 업데이트 · 제거 시 실행 중인 Miru를 먼저 종료함
+- 설치 폴더의 번들 `adb.exe`가 실행 중이면 `adb kill-server`로 공유 ADB 서버(포트 5037)를 종료함
+- 이때 같은 ADB 서버를 쓰던 scrcpy · Android Studio 등 다른 도구의 연결도 끊기므로 해당 도구에서 다시 연결해야 함
 
 ## 3. 사용
 
@@ -78,11 +80,12 @@
 |---|---|
 | 앱 종료 시 미러링 유지(설정 OFF) | 남은 scrcpy 창의 한글 입력 보조 · 한/영 키 변환 중단 · 다음 실행 시 미관리 |
 | 파일명 | 줄바꿈 포함 파일명 미지원 |
-| 다운로드 진행률 | 파일 단위 표시(파일 내부 진행률 없음) |
-| 업로드 이름 충돌 | 폰에 같은 이름 존재 시 해당 파일 건너뜀 |
-| 무선 망 | AP 격리 · 멀티캐스트 차단 망은 QR 실패 → 수동 연결 사용 |
-| 무선 디버깅 포트 | 폰 무선 디버깅 재시작 시 포트 변경 → 최근 기기 다시 연결 실패 · 새 포트 입력 필요 |
-| 주입 한/영 키 | 원격 데스크톱 · 매크로가 주입한 한/영 키 미변환 |
+| 업로드 이름 충돌 | 폴더 덮어쓰기 미지원(새 이름 · 건너뜀만 가능) · 폴더 ↔ 파일 같은 이름 덮어쓰기 거부 |
+| 전송 진행률 | 폴더 전송 · 1MiB 미만 파일 업로드는 중간 % 미표시(항목 완료 단위) |
+| 업로드 임시 파일 | 덮어쓰기 업로드 중 앱 강제 종료 시 대상 폴더에 `.miru_upload_*.tmp` 잔존 가능(수동 삭제) |
+| 주입 한/영 키 | 원격 데스크톱 · 매크로 도구가 주입한 한/영 키 변환은 도구별 미측정 |
+| 무선 재연결 | 저장된 IP가 다른 폰에 재할당되면 연결 해제 · `IP:포트` 수동 연결 필요 |
+| 무선 망 | AP 격리 · 멀티캐스트 차단 망은 QR · 무선 포트 자동 복구 실패 → 수동 연결 사용 |
 
 ## 6. 빌드
 
@@ -93,13 +96,13 @@
 | 개발 실행 | `npm run tauri dev` |
 | 프런트 검사 | `npx tsc --noEmit` · `npm run build` |
 | 백엔드 검사 | `cd src-tauri` → `cargo check --all-targets` · `cargo test` |
-| 릴리스 빌드 | `powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1` → `artifacts/v0.1.0/` |
+| 릴리스 빌드 | `powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1` → `artifacts/v0.1.1/` |
 | 서드파티 고지 갱신 | 의존성 변경 시 `node scripts/gen-third-party.mjs` |
 
 | 릴리스 산출물 | 내용 |
 |---|---|
-| `Miru_0.1.0_x64-setup.exe` | NSIS 설치본 |
-| `Miru_0.1.0_x64-portable.zip` | `miru.exe` · `LICENSE` · `NOTICE` · `THIRD_PARTY_NOTICES.md` · `LICENSES/` · `resources/bin/`(15개 파일) |
+| `Miru_0.1.1_x64-setup.exe` | NSIS 설치본 |
+| `Miru_0.1.1_x64-portable.zip` | `miru.exe` · `LICENSE` · `NOTICE` · `THIRD_PARTY_NOTICES.md` · `LICENSES/` · `resources/bin/`(15개 파일) |
 | `ffmpeg-9.0.2.tar.xz` · `libusb-1.0.30.tar.gz` | LGPL 대응 소스(상류 원본 · SHA-256 대조) |
 | `SHA256SUMS.txt` | 위 파일의 SHA-256 |
 

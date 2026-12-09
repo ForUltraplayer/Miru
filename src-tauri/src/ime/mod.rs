@@ -99,6 +99,18 @@ impl Tracker {
 /// Windows `VK_HANGUL`(한/영 키, `kbd101a.dll` 배열에서는 오른쪽 Alt도 이 값).
 pub const VK_HANGUL: u32 = 0x15;
 
+/// Miru가 `SendInput`으로 주입한 키 이벤트를 식별하는 `dwExtraInfo` 표식(무한 루프 방지).
+#[cfg(target_pointer_width = "64")]
+pub const MIRU_INJECTED_EXTRA_INFO: usize = 0x4D49_5255_4B45_5901;
+#[cfg(not(target_pointer_width = "64"))]
+pub const MIRU_INJECTED_EXTRA_INFO: usize = 0x4D49_5201;
+
+/// Miru 자신이 `SendInput`으로 주입한 키 이벤트인지 판별한다.
+/// 원격 데스크톱(RDP · Parsec 등)이나 가상 키보드가 주입한 키는 `dwExtraInfo`가 달라 `false`다.
+pub fn is_self_injected(injected: bool, extra_info: usize) -> bool {
+    injected && extra_info == MIRU_INJECTED_EXTRA_INFO
+}
+
 /// 폰 언어 전환 단축키(PC Set 1 스캔코드). 삼성 키보드 기본 단축키 중 Shift+Space를 쓴다(Phase 2 실측).
 pub struct PhoneSwitchKey {
     pub modifier: u16,
@@ -110,6 +122,10 @@ pub const PHONE_SWITCH_KEY: PhoneSwitchKey = PhoneSwitchKey { modifier: 0x2A, ke
 /// 키 업이 오지 않는 make 전용 한/영 키에서 눌림 상태가 굳지 않도록, 이 시간 넘게 다운이 끊기면 새 눌림으로 본다.
 /// Windows 키 반복 지연 최대값(약 1초)보다 길게 잡아 길게 누른 키의 자동 반복은 계속 억제한다.
 pub const KEY_HOLD_STALE_MS: u32 = 1_100;
+
+/// Miru가 Shift+Space를 주입한 뒤 이 시간 안에 들어오는 외부 주입 `VK_HANGUL`은 변환하지 않고 통과시킨다.
+/// Shift+Space를 한/영 키로 바꾸는 키 변환 도구와 서로 주입을 주고받는 무한 반복을 끊는다.
+pub const SELF_SEND_COOLDOWN_MS: u32 = 150;
 
 /// 한/영 키가 들어온 순간 함께 눌려 있던 수정자 키.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -139,22 +155,43 @@ enum Held {
 #[derive(Debug, Default)]
 pub struct HangulKeyRemap {
     held: Option<(Held, u32)>,
+    /// 마지막으로 폰 전환 키를 실제 주입한 시각(`GetTickCount` 기준 ms).
+    last_send: Option<u32>,
+    /// 쿨다운 안에 통과시킨 외부 주입 `VK_HANGUL` 다운의 짝 키 업도 통과시킨다.
+    injected_pass: bool,
 }
 
 impl HangulKeyRemap {
+    /// 폰 전환 키를 주입하는 순간 호출한다(`time`은 `KBDLLHOOKSTRUCT.time`과 같은 틱 시계).
+    pub fn note_sent(&mut self, time: u32) {
+        self.last_send = Some(time);
+    }
+
     /// `time`은 `KBDLLHOOKSTRUCT.time`(ms). 전경 · 수정자 조회는 한/영 키 다운에서만 호출한다.
     pub fn on_key(
         &mut self,
         vk: u32,
         injected: bool,
+        extra_info: usize,
         up: bool,
         time: u32,
         mirror_foreground: impl FnOnce() -> bool,
         modifiers: impl FnOnce() -> HeldModifiers,
     ) -> KeyAction {
-        // 자기 SendInput · 다른 프로그램 주입 키는 건드리지 않는다(무한 루프 방지).
-        if injected || vk != VK_HANGUL {
+        // Miru 자기 주입 키와 한/영 키 외 입력은 조회 없이 통과한다(무한 루프 방지 · 외부 주입 VK_HANGUL은 허용).
+        if is_self_injected(injected, extra_info) || vk != VK_HANGUL {
             return KeyAction::Pass;
+        }
+        // Miru 주입 직후 외부 도구가 주입한 한/영 키(Shift+Space → VK_HANGUL 변환 도구)는 그대로 넘긴다. 물리 키는 대상 아님.
+        if injected {
+            if up && self.injected_pass {
+                self.injected_pass = false;
+                return KeyAction::Pass;
+            }
+            if !up && self.last_send.is_some_and(|t| time.wrapping_sub(t) <= SELF_SEND_COOLDOWN_MS) {
+                self.injected_pass = true;
+                return KeyAction::Pass;
+            }
         }
         if up {
             return match self.held.take() {
@@ -515,19 +552,92 @@ mod tests {
     const NONE: HeldModifiers = HeldModifiers { shift: false, other: false };
 
     fn press(r: &mut HangulKeyRemap, up: bool, time: u32, mirror: bool, mods: HeldModifiers) -> KeyAction {
-        r.on_key(VK_HANGUL, false, up, time, || mirror, || mods)
+        r.on_key(VK_HANGUL, false, 0, up, time, || mirror, || mods)
     }
 
     #[test]
-    fn non_hangul_and_injected_keys_pass_without_lookups() {
+    fn non_hangul_and_self_injected_keys_pass_without_lookups() {
         let mut r = HangulKeyRemap::default();
-        // VK_RMENU(해외 배열 오른쪽 Alt · AltGr) · VK_SPACE는 전경 · 수정자 조회 없이 통과한다.
+        // VK_RMENU(해외 배열 오른쪽 Alt · AltGr) · VK_SPACE는 물리 · 외부 주입 모두 전경 · 수정자 조회 없이 통과한다.
         for vk in [0xA5, 0x20, 0x41] {
-            let action = r.on_key(vk, false, false, 0, || panic!("전경 조회"), || panic!("수정자 조회"));
+            let action = r.on_key(vk, false, 0, false, 0, || panic!("전경 조회"), || panic!("수정자 조회"));
             assert_eq!(action, KeyAction::Pass);
+            let ext_injected = r.on_key(vk, true, 0, false, 0, || panic!("전경 조회"), || panic!("수정자 조회"));
+            assert_eq!(ext_injected, KeyAction::Pass);
         }
-        let action = r.on_key(VK_HANGUL, true, false, 0, || panic!("전경 조회"), || panic!("수정자 조회"));
-        assert_eq!(action, KeyAction::Pass);
+        // Miru 자기 주입(LLKHF_INJECTED + MIRU_INJECTED_EXTRA_INFO)은 VK_HANGUL이어도 조회 없이 통과한다.
+        let self_injected = r.on_key(
+            VK_HANGUL,
+            true,
+            MIRU_INJECTED_EXTRA_INFO,
+            false,
+            0,
+            || panic!("전경 조회"),
+            || panic!("수정자 조회"),
+        );
+        assert_eq!(self_injected, KeyAction::Pass);
+        assert!(is_self_injected(true, MIRU_INJECTED_EXTRA_INFO));
+        assert!(!is_self_injected(true, 0));
+        assert!(!is_self_injected(false, MIRU_INJECTED_EXTRA_INFO));
+    }
+
+    #[test]
+    fn external_injected_hangul_remaps_in_mirror_and_passes_outside() {
+        let mut r = HangulKeyRemap::default();
+        // 원격 데스크톱(RDP · Parsec 등)이 주입한 VK_HANGUL(LLKHF_INJECTED, 다른 dwExtraInfo)은 미러링 창에서 변환한다.
+        assert_eq!(
+            r.on_key(VK_HANGUL, true, 0, false, 0, || true, || NONE),
+            KeyAction::SwallowAndSend { shift_held: false }
+        );
+        assert_eq!(r.on_key(VK_HANGUL, true, 0, true, 40, || true, || NONE), KeyAction::Swallow);
+        // 0이 아닌 외부 매직 값도 Miru 표식과 다르면 변환한다.
+        assert_eq!(
+            r.on_key(VK_HANGUL, true, 0xDEAD_BEEF, false, 200, || true, || NONE),
+            KeyAction::SwallowAndSend { shift_held: false }
+        );
+        assert_eq!(r.on_key(VK_HANGUL, true, 0xDEAD_BEEF, true, 240, || true, || NONE), KeyAction::Swallow);
+        // 미러링 창 밖에서는 외부 주입 VK_HANGUL도 그대로 통과한다.
+        assert_eq!(r.on_key(VK_HANGUL, true, 0, false, 500, || false, || NONE), KeyAction::Pass);
+        assert_eq!(r.on_key(VK_HANGUL, true, 0, true, 540, || false, || NONE), KeyAction::Pass);
+    }
+
+    #[test]
+    fn cooldown_breaks_mutual_injection_loop_with_shift_space_converter() {
+        let mut r = HangulKeyRemap::default();
+        // 물리 한/영 키 → Miru가 Shift+Space 주입(t=10)
+        assert_eq!(press(&mut r, false, 0, true, NONE), KeyAction::SwallowAndSend { shift_held: false });
+        r.note_sent(10);
+        assert_eq!(press(&mut r, true, 60, true, NONE), KeyAction::Swallow);
+        // 변환 도구가 그 Shift+Space를 VK_HANGUL로 바꿔 주입(150ms 안) → 재변환 없이 통과(다운 · 업 모두)
+        assert_eq!(r.on_key(VK_HANGUL, true, 0, false, 80, || true, || NONE), KeyAction::Pass);
+        assert_eq!(r.on_key(VK_HANGUL, true, 0, true, 95, || true, || NONE), KeyAction::Pass);
+        assert_eq!(r.on_key(VK_HANGUL, true, 0, false, 10 + SELF_SEND_COOLDOWN_MS, || true, || NONE), KeyAction::Pass);
+        assert_eq!(r.on_key(VK_HANGUL, true, 0, true, 10 + SELF_SEND_COOLDOWN_MS + 5, || true, || NONE), KeyAction::Pass);
+        // 쿨다운이 지난 외부 주입(원격 데스크톱 한/영 키)은 다시 변환한다.
+        assert_eq!(
+            r.on_key(VK_HANGUL, true, 0, false, 400, || true, || NONE),
+            KeyAction::SwallowAndSend { shift_held: false }
+        );
+        assert_eq!(r.on_key(VK_HANGUL, true, 0, true, 440, || true, || NONE), KeyAction::Swallow);
+        // 쿨다운 안이라도 물리 키(주입 아님)는 평소대로 변환한다.
+        r.note_sent(1_000);
+        assert_eq!(press(&mut r, false, 1_050, true, NONE), KeyAction::SwallowAndSend { shift_held: false });
+        // 틱 랩어라운드에서도 쿨다운을 판정한다.
+        let mut r = HangulKeyRemap::default();
+        r.note_sent(u32::MAX - 20);
+        assert_eq!(r.on_key(VK_HANGUL, true, 0, false, 30, || true, || NONE), KeyAction::Pass);
+    }
+
+    #[test]
+    fn cooldown_pass_does_not_disturb_held_physical_key() {
+        let mut r = HangulKeyRemap::default();
+        // 물리 키를 누른 채 변환 도구 주입이 끼어들어도 물리 키의 삼킴 상태(자동 반복 · 업)는 유지된다.
+        assert_eq!(press(&mut r, false, 0, true, NONE), KeyAction::SwallowAndSend { shift_held: false });
+        r.note_sent(5);
+        assert_eq!(r.on_key(VK_HANGUL, true, 0, false, 40, || true, || NONE), KeyAction::Pass);
+        assert_eq!(r.on_key(VK_HANGUL, true, 0, true, 50, || true, || NONE), KeyAction::Pass);
+        assert_eq!(press(&mut r, false, 500, true, NONE), KeyAction::Swallow);
+        assert_eq!(press(&mut r, true, 600, true, NONE), KeyAction::Swallow);
     }
 
     #[test]

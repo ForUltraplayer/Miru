@@ -124,8 +124,8 @@ pub async fn get_bundle_info(state: State<'_, AppState>) -> Result<BundleInfo, S
 pub async fn start_qr_pairing(app: AppHandle, state: State<'_, AppState>) -> Result<qr::StartedPairing, String> {
     let adb = qr::BundledAdb(state.bins.adb.clone());
     state.wireless.start(adb, qr::Timing::DEFAULT, move |session_id: &str, stage: &qr::Stage| {
-        if let qr::Stage::Connected { addr, model, .. } = stage {
-            wireless::record_recent(&app, addr, model.clone());
+        if let qr::Stage::Connected { addr, model, hardware_serial, .. } = stage {
+            wireless::record_recent(&app, addr, model.clone(), hardware_serial.clone());
         }
         let _ = app.emit("qr:status", qr::QrStatus::new(session_id, stage));
     })
@@ -161,12 +161,42 @@ pub async fn manual_pair_connect(
     }
     client::connect(adb, &connect_addr).await?;
     let model = client::product_model(adb, &connect_addr).await;
+    let hardware_serial = client::hardware_serial(adb, &connect_addr).await;
     let device_state = client::device_state(adb, &connect_addr).await.unwrap_or_else(|| "connecting".into());
-    wireless::record_recent(&app, &connect_addr, model.clone());
+    wireless::record_recent(&app, &connect_addr, model.clone(), hardware_serial);
     Ok(DeviceInfo {
         serial: connect_addr,
         state: device_state,
         model,
+        connection: ConnectionKind::Wifi,
+        alias_serials: Vec::new(),
+    })
+}
+
+/// 최근 무선 기기 재연결: 저장된 `addr` 실패 시 `adb mdns services`에서 새 포트를 찾아 자동 재시도하고 목록을 갱신한다.
+#[tauri::command]
+pub async fn reconnect_recent_wireless_device(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    addr: String,
+    hardware_serial: Option<String>,
+) -> Result<DeviceInfo, String> {
+    let known_hw = hardware_serial.filter(|s| !s.is_empty()).or_else(|| {
+        state
+            .config
+            .lock()
+            .unwrap()
+            .recent_wireless_devices
+            .iter()
+            .find(|d| d.addr == addr)
+            .and_then(|d| d.hardware_serial.clone())
+    });
+    let res = wireless::reconnect_recent(&state.bins.adb, &addr, known_hw.as_deref()).await?;
+    wireless::record_recent(&app, &res.addr, res.model.clone(), res.hardware_serial.clone());
+    Ok(DeviceInfo {
+        serial: res.serial,
+        state: res.state,
+        model: res.model,
         connection: ConnectionKind::Wifi,
         alias_serials: Vec::new(),
     })
@@ -273,9 +303,17 @@ pub fn fs_upload(
     serial: String,
     local_paths: Vec<String>,
     remote_dir: String,
+    conflict_policy: Option<files::ConflictPolicy>,
 ) -> Result<TransferStarted, String> {
     online_serial(&state, &serial)?;
-    let job_id = state.files.start_upload(progress_sink(app), state.bins.adb.clone(), serial, &local_paths, &remote_dir)?;
+    let job_id = state.files.start_upload(
+        progress_sink(app),
+        state.bins.adb.clone(),
+        serial,
+        &local_paths,
+        &remote_dir,
+        conflict_policy.unwrap_or_default(),
+    )?;
     Ok(TransferStarted { job_id })
 }
 
