@@ -6,7 +6,7 @@ A Windows launcher for Android mirroring that runs the stock [scrcpy](https://gi
 
 | Item | Details |
 |---|---|
-| Version | 0.1.1 |
+| Version | 0.1.2 |
 | OS | Windows 10/11 x64 |
 | Mirroring engine | Stock scrcpy 5.0.1 · adb 37.0.1 (bundled, unmodified) |
 | Mirror window | Separate scrcpy window (Miru is the control window and tray icon) |
@@ -34,8 +34,8 @@ A Windows launcher for Android mirroring that runs the stock [scrcpy](https://gi
 
 | Type | File | Notes |
 |---|---|---|
-| Installer | `Miru_0.1.1_x64-setup.exe` | Per-user install (no admin rights); Korean/English installer UI |
-| Portable | `Miru_0.1.1_x64-portable.zip` | Extract and run `miru.exe`; keep `miru.exe` and the `resources\bin` folder together |
+| Installer | `Miru_0.1.2_x64-setup.exe` | Per-user install (no admin rights); Korean/English installer UI |
+| Portable | `Miru_0.1.2_x64-portable.zip` | Extract and run `miru.exe`; keep `miru.exe` and the `resources\bin` folder together |
 
 | Requirement | Details |
 |---|---|
@@ -98,13 +98,13 @@ A Windows launcher for Android mirroring that runs the stock [scrcpy](https://gi
 | Dev run | `npm run tauri dev` |
 | Frontend checks | `npx tsc --noEmit`, `npm run build` |
 | Backend checks | `cd src-tauri` → `cargo check --all-targets`, `cargo test` |
-| Release build | `powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1` → `artifacts/v0.1.1/` |
+| Release build | `powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1` → `artifacts/v0.1.2/` |
 | Refresh third-party notices | After dependency changes: `node scripts/gen-third-party.mjs` |
 
 | Release asset | Contents |
 |---|---|
-| `Miru_0.1.1_x64-setup.exe` | NSIS installer |
-| `Miru_0.1.1_x64-portable.zip` | `miru.exe`, `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `LICENSES/`, `resources/bin/` (15 files) |
+| `Miru_0.1.2_x64-setup.exe` | NSIS installer |
+| `Miru_0.1.2_x64-portable.zip` | `miru.exe`, `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `LICENSES/`, `resources/bin/` (15 files) |
 | `ffmpeg-9.0.2.tar.xz`, `libusb-1.0.30.tar.gz` | LGPL corresponding source (upstream archives, SHA-256 verified) |
 | `SHA256SUMS.txt` | SHA-256 of the files above |
 

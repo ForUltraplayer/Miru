@@ -6,7 +6,7 @@
 
 | 항목 | 내용 |
 |---|---|
-| 버전 | 0.1.1 |
+| 버전 | 0.1.2 |
 | 대상 OS | Windows 10/11 x64 |
 | 미러링 엔진 | 순정 scrcpy 5.0.1 · adb 37.0.1(무수정 번들) |
 | 미러링 창 | scrcpy 별도 창(Miru는 제어창 · 시스템 트레이) |
@@ -34,8 +34,8 @@
 
 | 방식 | 파일 | 비고 |
 |---|---|---|
-| 설치본 | `Miru_0.1.1_x64-setup.exe` | 현재 사용자 설치(관리자 권한 불필요) · 한국어/영어 설치 화면 |
-| 포터블 | `Miru_0.1.1_x64-portable.zip` | 압축 해제 후 `miru.exe` 실행 · `miru.exe`와 `resources\bin` 폴더 위치 유지 |
+| 설치본 | `Miru_0.1.2_x64-setup.exe` | 현재 사용자 설치(관리자 권한 불필요) · 한국어/영어 설치 화면 |
+| 포터블 | `Miru_0.1.2_x64-portable.zip` | 압축 해제 후 `miru.exe` 실행 · `miru.exe`와 `resources\bin` 폴더 위치 유지 |
 
 | 요구 사항 | 내용 |
 |---|---|
@@ -98,13 +98,13 @@
 | 개발 실행 | `npm run tauri dev` |
 | 프런트 검사 | `npx tsc --noEmit` · `npm run build` |
 | 백엔드 검사 | `cd src-tauri` → `cargo check --all-targets` · `cargo test` |
-| 릴리스 빌드 | `powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1` → `artifacts/v0.1.1/` |
+| 릴리스 빌드 | `powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1` → `artifacts/v0.1.2/` |
 | 서드파티 고지 갱신 | 의존성 변경 시 `node scripts/gen-third-party.mjs` |
 
 | 릴리스 산출물 | 내용 |
 |---|---|
-| `Miru_0.1.1_x64-setup.exe` | NSIS 설치본 |
-| `Miru_0.1.1_x64-portable.zip` | `miru.exe` · `LICENSE` · `NOTICE` · `THIRD_PARTY_NOTICES.md` · `LICENSES/` · `resources/bin/`(15개 파일) |
+| `Miru_0.1.2_x64-setup.exe` | NSIS 설치본 |
+| `Miru_0.1.2_x64-portable.zip` | `miru.exe` · `LICENSE` · `NOTICE` · `THIRD_PARTY_NOTICES.md` · `LICENSES/` · `resources/bin/`(15개 파일) |
 | `ffmpeg-9.0.2.tar.xz` · `libusb-1.0.30.tar.gz` | LGPL 대응 소스(상류 원본 · SHA-256 대조) |
 | `SHA256SUMS.txt` | 위 파일의 SHA-256 |
 
