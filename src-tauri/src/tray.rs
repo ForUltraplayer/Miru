@@ -1,6 +1,6 @@
 //! @file tray.rs
 //! @brief 시스템 트레이: 메뉴(Miru 열기 · 기기별 미러링 시작/종료 최대 5대 · 종료) · 좌클릭 창 표시 ·
-//! 창 닫기 정책(트레이로 숨김 / 종료) · 종료 정리
+//! 창 닫기 정책(트레이로 숨김 / 종료) · 전송 중 종료 확인 · 종료 정리
 
 use crate::AppState;
 use crate::adb::{ConnectionKind, DeviceInfo};
@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Listener, Manager, Window, WindowEvent, Wry};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 const TRAY_ID: &str = "main";
 const MENU_OPEN: &str = "open";
@@ -24,13 +25,19 @@ pub const MAX_TRAY_DEVICES: usize = 5;
 pub enum CloseAction {
     /// 닫기를 막고 창만 숨긴다(미러링 · IME 훅 · 기기 감시 유지).
     HideToTray,
+    /// 닫기를 막고 전송을 중단하고 끝낼지 묻는다.
+    ConfirmQuit,
     /// 그대로 닫혀 앱이 종료된다(`RunEvent::Exit`에서 정리).
     Exit,
 }
 
 /// 트레이 `종료`로 이미 종료 중이면 숨기지 않는다.
-pub fn close_action(minimize_to_tray_on_close: bool, quitting: bool) -> CloseAction {
-    if minimize_to_tray_on_close && !quitting { CloseAction::HideToTray } else { CloseAction::Exit }
+pub fn close_action(minimize_to_tray_on_close: bool, quitting: bool, transferring: bool) -> CloseAction {
+    match (quitting, minimize_to_tray_on_close, transferring) {
+        (true, _, _) | (false, false, false) => CloseAction::Exit,
+        (false, true, _) => CloseAction::HideToTray,
+        (false, false, true) => CloseAction::ConfirmQuit,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,10 +155,41 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// 트레이 `종료`: 실제 종료(정리는 `RunEvent::Exit`의 `shutdown`).
+/// 트레이 `종료`: 파일 전송 중이면 먼저 확인한다.
 pub fn quit(app: &AppHandle) {
+    if app.state::<AppState>().files.is_active() { confirm_quit(app) } else { quit_now(app) }
+}
+
+/// 실제 종료(정리는 `RunEvent::Exit`의 `shutdown`).
+fn quit_now(app: &AppHandle) {
     app.state::<AppState>().quitting.store(true, Ordering::SeqCst);
     app.exit(0);
+}
+
+/// 전송을 중단하고 끝낼지 묻는다. 메인 스레드에서 불리므로 응답은 콜백으로 받는다.
+fn confirm_quit(app: &AppHandle) {
+    // 확인 창이 떠 있는 동안 트레이 `종료`를 다시 눌러도 하나만 띄운다.
+    if app.state::<AppState>().quit_prompt.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // 창이 숨겨져 있으면 확인 창이 다른 창 뒤에 가려질 수 있으므로 창을 띄우고 그 위에 묻는다.
+    show_main_window(app);
+    let mut dialog = app
+        .dialog()
+        .message("파일을 전송하고 있습니다. 지금 종료하면 전송이 중단되고, 다 옮기지 못한 파일은 저장되지 않습니다.\n\n종료하시겠습니까?")
+        .title("Miru 종료")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom("종료".into(), "계속 전송".into()));
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.parent(&window);
+    }
+    let handle = app.clone();
+    dialog.show(move |confirmed| {
+        handle.state::<AppState>().quit_prompt.store(false, Ordering::SeqCst);
+        if confirmed {
+            quit_now(&handle);
+        }
+    });
 }
 
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
@@ -161,9 +199,16 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
     }
     let state = window.state::<AppState>();
     let minimize = state.config.lock().unwrap().minimize_to_tray_on_close;
-    if close_action(minimize, state.quitting.load(Ordering::SeqCst)) == CloseAction::HideToTray {
-        api.prevent_close();
-        let _ = window.hide();
+    match close_action(minimize, state.quitting.load(Ordering::SeqCst), state.files.is_active()) {
+        CloseAction::HideToTray => {
+            api.prevent_close();
+            let _ = window.hide();
+        }
+        CloseAction::ConfirmQuit => {
+            api.prevent_close();
+            confirm_quit(window.app_handle());
+        }
+        CloseAction::Exit => {}
     }
 }
 
@@ -196,10 +241,19 @@ mod tests {
 
     #[test]
     fn close_hides_only_when_enabled_and_not_quitting() {
-        assert_eq!(close_action(true, false), CloseAction::HideToTray);
-        assert_eq!(close_action(false, false), CloseAction::Exit);
-        assert_eq!(close_action(true, true), CloseAction::Exit);
-        assert_eq!(close_action(false, true), CloseAction::Exit);
+        assert_eq!(close_action(true, false, false), CloseAction::HideToTray);
+        assert_eq!(close_action(false, false, false), CloseAction::Exit);
+        assert_eq!(close_action(true, true, false), CloseAction::Exit);
+        assert_eq!(close_action(false, true, false), CloseAction::Exit);
+    }
+
+    #[test]
+    fn close_asks_only_when_it_would_exit_during_transfer() {
+        assert_eq!(close_action(false, false, true), CloseAction::ConfirmQuit);
+        // 트레이로 숨기면 전송이 계속되고, 종료를 확인한 뒤에는 다시 묻지 않는다.
+        assert_eq!(close_action(true, false, true), CloseAction::HideToTray);
+        assert_eq!(close_action(true, true, true), CloseAction::Exit);
+        assert_eq!(close_action(false, true, true), CloseAction::Exit);
     }
 
     #[test]

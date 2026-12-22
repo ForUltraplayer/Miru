@@ -58,7 +58,7 @@ A Windows launcher for Android mirroring that runs the stock [scrcpy](https://gi
 | Mirroring | `미러링 시작` on the device card; while running, toggle the phone screen or `종료` |
 | File transfer | In the File explorer tab, open a folder → `PC 파일 업로드` or drag PC files in; `다운로드` per row |
 | Tray | Left click shows the window; right click opens per-device mirroring and Quit |
-| Quit | Tray menu `종료` (with default settings the window close button only hides to tray) |
+| Quit | Tray menu `종료` (with default settings the window close button only hides to tray); asks for confirmation while files are being transferred |
 
 - After disconnecting a wireless device, adb may reconnect automatically while wireless debugging stays on; turn wireless debugging off on the phone to disconnect completely
 
@@ -83,6 +83,8 @@ A Windows launcher for Android mirroring that runs the stock [scrcpy](https://gi
 | Upload name conflicts | Folders cannot be overwritten (rename or skip only); overwriting a folder with a file of the same name, or vice versa, is rejected |
 | Transfer progress | Folder transfers and uploads of files under 1 MiB show no intermediate % (per-item completion only) |
 | Upload temp files | If the app is killed during an overwrite upload, a `.miru_upload_*.tmp` file may remain in the target folder (delete it manually) |
+| Download temp files | Downloads are saved as `.miru_download_*.tmp` in the destination folder until complete; the temp file or folder may remain if the app is killed during a download (delete it manually) |
+| Failed folder downloads | Files received before the failure are kept in a `name (일부)` folder; if the phone does not respond, Miru cannot tell whether the last file is truncated and names it in the error message |
 | Injected Han/Eng key | Conversion of Han/Eng keys injected by remote desktop or macro tools has not been measured per tool |
 | Wireless reconnect | If the saved IP is reassigned to another phone, Miru disconnects it; connect manually with `IP:port` |
 | Wireless network | AP isolation or blocked multicast makes QR pairing and automatic port recovery fail; use the manual connection |

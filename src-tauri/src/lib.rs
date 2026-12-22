@@ -44,6 +44,8 @@ pub struct AppState {
     pub thumbnails: ThumbnailService,
     /// 트레이 `종료`로 종료 중(창 닫기를 트레이 숨김으로 바꾸지 않음).
     pub quitting: AtomicBool,
+    /// 전송 중 종료 확인 창이 떠 있음(중복 표시 방지).
+    pub quit_prompt: AtomicBool,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -74,6 +76,7 @@ pub fn run() {
                 files: TransferJobs::default(),
                 thumbnails: ThumbnailService::default(),
                 quitting: AtomicBool::new(false),
+                quit_prompt: AtomicBool::new(false),
             });
             tray::setup(app.handle())?;
             tauri::async_runtime::spawn(tracker::run(app.handle().clone()));
