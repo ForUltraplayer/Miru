@@ -218,7 +218,8 @@ function TransferBanner({ job, onCancel, onDismiss }: { job: TransferProgress; o
     <div className="flex items-center gap-3 px-4 py-2 text-xs">
       <div className="min-w-0 flex-1">
         <div className="flex items-center justify-between gap-2">
-          <p className={`min-w-0 truncate ${job.error ? "text-amber-800" : "text-slate-700"}`} title={status}>
+          {/* 실패 안내는 남은 파일의 위치와 이름을 담으므로 자르지 않고 줄을 바꾼다. */}
+          <p className={`min-w-0 ${job.error ? "wrap-anywhere text-amber-800" : "truncate text-slate-700"}`} title={status}>
             {status}
           </p>
           {!job.done && <span className="shrink-0 font-medium text-indigo-700 tabular-nums">{pct}%</span>}
@@ -515,14 +516,31 @@ export function FilesTab({ devices, active, notify }: Props) {
 
   const allSelected = entries.length > 0 && entries.every((e) => selected.has(e.path));
   const selectedPaths = entries.filter((e) => selected.has(e.path)).map((e) => e.path);
-  const jobList = Object.values(jobs);
+  // 닫지 않은 안내가 쌓여 스크롤이 생겨도 최근 전송이 보이도록 위에 둔다.
+  const jobList = Object.values(jobs).reverse();
+  const transfers = jobList.length > 0 && (
+    <div className="max-h-1/2 shrink-0 divide-y divide-slate-100 overflow-y-auto border-t border-slate-200 bg-white">
+      {jobList.map((job) => (
+        <TransferBanner
+          key={job.jobId}
+          job={job}
+          onCancel={() => api.fsCancelTransfer(job.jobId).catch((e) => notify(errorText(e)))}
+          onDismiss={() => setJobs(({ [job.jobId]: _, ...rest }) => rest)}
+        />
+      ))}
+    </div>
+  );
 
+  // 연결이 끊겨 전송이 실패하면 기기도 함께 사라지므로 전송 안내는 기기가 없어도 보여준다.
   if (!device) {
     return (
-      <div className="flex h-full flex-col items-center justify-center px-6 text-center">
-        <FolderIcon className="h-10 w-10 text-slate-400" />
-        <p className="mt-3 text-sm font-medium text-slate-700">연결된 기기가 없습니다</p>
-        <p className="mt-1 text-xs text-slate-500">USB 또는 무선으로 폰을 연결하면 폰 저장소(/sdcard)를 열 수 있습니다</p>
+      <div className="flex h-full flex-col">
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-6 text-center">
+          <FolderIcon className="h-10 w-10 text-slate-400" />
+          <p className="mt-3 text-sm font-medium text-slate-700">연결된 기기가 없습니다</p>
+          <p className="mt-1 text-xs text-slate-500">USB 또는 무선으로 폰을 연결하면 폰 저장소(/sdcard)를 열 수 있습니다</p>
+        </div>
+        {transfers}
       </div>
     );
   }
@@ -740,18 +758,7 @@ export function FilesTab({ devices, active, notify }: Props) {
           )}
         </div>
 
-        {jobList.length > 0 && (
-          <div className="divide-y divide-slate-100 border-t border-slate-200 bg-white">
-            {jobList.map((job) => (
-              <TransferBanner
-                key={job.jobId}
-                job={job}
-                onCancel={() => api.fsCancelTransfer(job.jobId).catch((e) => notify(errorText(e)))}
-                onDismiss={() => setJobs(({ [job.jobId]: _, ...rest }) => rest)}
-              />
-            ))}
-          </div>
-        )}
+        {transfers}
 
         {dragOver && (
           <div className="pointer-events-none absolute inset-2 flex items-center justify-center rounded-xl border-2 border-dashed border-indigo-400 bg-indigo-50/80 text-sm font-medium text-indigo-700">

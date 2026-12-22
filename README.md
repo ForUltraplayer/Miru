@@ -6,7 +6,7 @@
 
 | 항목 | 내용 |
 |---|---|
-| 버전 | 0.1.1 |
+| 버전 | 0.1.2 |
 | 대상 OS | Windows 10/11 x64 |
 | 미러링 엔진 | 순정 scrcpy 5.0.1 · adb 37.0.1(무수정 번들) |
 | 미러링 창 | scrcpy 별도 창(Miru는 제어창 · 시스템 트레이) |
@@ -34,8 +34,8 @@
 
 | 방식 | 파일 | 비고 |
 |---|---|---|
-| 설치본 | `Miru_0.1.1_x64-setup.exe` | 현재 사용자 설치(관리자 권한 불필요) · 한국어/영어 설치 화면 |
-| 포터블 | `Miru_0.1.1_x64-portable.zip` | 압축 해제 후 `miru.exe` 실행 · `miru.exe`와 `resources\bin` 폴더 위치 유지 |
+| 설치본 | `Miru_0.1.2_x64-setup.exe` | 현재 사용자 설치(관리자 권한 불필요) · 한국어/영어 설치 화면 |
+| 포터블 | `Miru_0.1.2_x64-portable.zip` | 압축 해제 후 `miru.exe` 실행 · `miru.exe`와 `resources\bin` 폴더 위치 유지 |
 
 | 요구 사항 | 내용 |
 |---|---|
@@ -58,7 +58,7 @@
 | 미러링 | 기기 카드 `미러링 시작` · 실행 중 `폰 화면 켜기/끄기` · `종료` |
 | 파일 전송 | 파일 탐색기 탭에서 폴더 이동 → `PC 파일 업로드` 또는 PC 파일 끌어다 놓기 · 행별 `다운로드` |
 | 트레이 | 아이콘 좌클릭: 창 표시 · 우클릭: 기기별 미러링 시작/종료 · 종료 |
-| 완전 종료 | 트레이 메뉴 `종료`(창 X 버튼은 기본값에서 트레이로 숨김) |
+| 완전 종료 | 트레이 메뉴 `종료`(창 X 버튼은 기본값에서 트레이로 숨김) · 파일 전송 중이면 종료 전 확인 |
 
 - 무선 연결 해제 후에도 폰의 무선 디버깅이 켜져 있으면 adb가 다시 자동 연결할 수 있음, 완전히 끊으려면 폰에서 무선 디버깅을 끔
 
@@ -83,6 +83,8 @@
 | 업로드 이름 충돌 | 폴더 덮어쓰기 미지원(새 이름 · 건너뜀만 가능) · 폴더 ↔ 파일 같은 이름 덮어쓰기 거부 |
 | 전송 진행률 | 폴더 전송 · 1MiB 미만 파일 업로드는 중간 % 미표시(항목 완료 단위) |
 | 업로드 임시 파일 | 덮어쓰기 업로드 중 앱 강제 종료 시 대상 폴더에 `.miru_upload_*.tmp` 잔존 가능(수동 삭제) |
+| 다운로드 임시 파일 | 완료 전까지 저장 폴더에 `.miru_download_*.tmp`로 저장 · 다운로드 중 앱 강제 종료 시 잔존 가능(수동 삭제) |
+| 폴더 다운로드 실패 | 먼저 받은 파일은 `이름 (일부)` 폴더에 보존 · 폰이 응답하지 않으면 마지막 파일의 잘림 여부 미확인(실패 안내에 파일 이름 표시) |
 | 주입 한/영 키 | 원격 데스크톱 · 매크로 도구가 주입한 한/영 키 변환은 도구별 미측정 |
 | 무선 재연결 | 저장된 IP가 다른 폰에 재할당되면 연결 해제 · `IP:포트` 수동 연결 필요 |
 | 무선 망 | AP 격리 · 멀티캐스트 차단 망은 QR · 무선 포트 자동 복구 실패 → 수동 연결 사용 |
@@ -96,13 +98,13 @@
 | 개발 실행 | `npm run tauri dev` |
 | 프런트 검사 | `npx tsc --noEmit` · `npm run build` |
 | 백엔드 검사 | `cd src-tauri` → `cargo check --all-targets` · `cargo test` |
-| 릴리스 빌드 | `powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1` → `artifacts/v0.1.1/` |
+| 릴리스 빌드 | `powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1` → `artifacts/v0.1.2/` |
 | 서드파티 고지 갱신 | 의존성 변경 시 `node scripts/gen-third-party.mjs` |
 
 | 릴리스 산출물 | 내용 |
 |---|---|
-| `Miru_0.1.1_x64-setup.exe` | NSIS 설치본 |
-| `Miru_0.1.1_x64-portable.zip` | `miru.exe` · `LICENSE` · `NOTICE` · `THIRD_PARTY_NOTICES.md` · `LICENSES/` · `resources/bin/`(15개 파일) |
+| `Miru_0.1.2_x64-setup.exe` | NSIS 설치본 |
+| `Miru_0.1.2_x64-portable.zip` | `miru.exe` · `LICENSE` · `NOTICE` · `THIRD_PARTY_NOTICES.md` · `LICENSES/` · `resources/bin/`(15개 파일) |
 | `ffmpeg-9.0.2.tar.xz` · `libusb-1.0.30.tar.gz` | LGPL 대응 소스(상류 원본 · SHA-256 대조) |
 | `SHA256SUMS.txt` | 위 파일의 SHA-256 |
 

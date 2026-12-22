@@ -1,7 +1,7 @@
 //! @file adb/files.rs
 //! @brief `/sdcard` 파일 탐색: 경로 정규화 · 셸 이스케이프 · `ls` 파서 · 목록 · 새 폴더 · 이름 변경 · 삭제 ·
 //! `adb push`/`pull` 전송 작업(파일 크기 기반 실시간 `%` `fs:progress` · 업로드 충돌 정책 · 덮어쓰기 임시 파일 교체 ·
-//! 취소 · 앱 종료 정리)
+//! 다운로드 임시 이름 · 실패한 폴더의 받은 파일 보존 · 취소 · 앱 종료 정리)
 
 use crate::proc::{hidden_command, kill_pid};
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,10 @@ const UPLOAD_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 const UPLOAD_POLL_MIN_BYTES: u64 = 1024 * 1024;
 /// adb 파이프 `[NN%]`가 이 시간 안에 왔으면 폰 크기 조회를 생략한다.
 const PIPE_FRESH: Duration = Duration::from_secs(1);
+/// 실패한 폴더 다운로드에서 마지막 파일의 폰 크기를 확인하는 시간 제한(연결이 끊긴 경우가 많음).
+const PARTIAL_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+/// 앱 종료 시 전송 작업이 스스로 정리되기를 기다리는 상한.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 // ---------------------------------------------------------------------------
 // 경로 · 이름 검증 · 셸 이스케이프 (단위 테스트 대상)
@@ -850,6 +854,91 @@ pub fn windows_safe_name(name: &str) -> String {
     if trimmed.is_empty() { "_".into() } else { trimmed.to_string() }
 }
 
+/// 다운로드용 임시 이름(저장 폴더와 같은 폴더 · 파일과 폴더 공통).
+pub fn download_temp_name(job_id: &str, index: usize) -> String {
+    format!(".miru_download_{job_id}_{index}.tmp")
+}
+
+/// 안내 문구용 이름(전체 경로는 한 줄 상태 표시에서 잘려 이름만 쓴다).
+fn file_label(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().to_string()
+}
+
+/// 다운로드 항목 1건 마무리: 완료면 `tmp`를 최종 이름으로 바꾸고, 취소 · 실패면 `tmp`만 지운다
+/// (폴더 실패는 `keep_partial_folder`).
+/// 최종 이름은 전송 중 생긴 같은 이름의 PC 파일을 덮어쓰지 않도록 이때 정한다(`rename`은 기존 파일을 교체함).
+pub fn finish_download(step: Step, tmp: &Path, dir: &Path, name: &str) -> Step {
+    if step == Step::Done {
+        return match std::fs::rename(tmp, unique_local_path(dir, name, |p| p.exists())) {
+            Ok(()) => Step::Done,
+            // 다 받은 내용이므로 지우지 않고 위치를 알린다.
+            Err(e) => Step::Failed(format!("받은 파일의 이름을 바꾸지 못했습니다(저장 폴더의 '{}'에 남김): {e}", file_label(tmp))),
+        };
+    }
+    let _ = if tmp.is_dir() { std::fs::remove_dir_all(tmp) } else { std::fs::remove_file(tmp) };
+    step
+}
+
+/// 폴더 안(하위 포함)에서 가장 늦게 쓴 파일(경로순). 수정 시각 해상도가 거친 저장 장치(FAT 2초 등)에서는
+/// 여러 파일의 시각이 같을 수 있어 모두 돌려준다. 파일이 없으면 비어 있다.
+fn last_written_files(dir: &Path) -> Vec<PathBuf> {
+    fn visit(dir: &Path) -> Vec<(std::time::SystemTime, PathBuf)> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .flat_map(|e| match e.metadata() {
+                Ok(meta) if meta.is_dir() => visit(&e.path()),
+                Ok(meta) => meta.modified().map(|time| (time, e.path())).into_iter().collect(),
+                Err(_) => Vec::new(),
+            })
+            .collect()
+    }
+    let files = visit(dir);
+    let latest = files.iter().map(|(time, _)| *time).max();
+    let mut last: Vec<_> = files.into_iter().filter(|(time, _)| Some(*time) == latest).map(|(_, path)| path).collect();
+    last.sort();
+    last
+}
+
+/// 실패한 폴더 다운로드 마무리: 먼저 받은 파일을 `이름 (일부)` 폴더로 남기고 위치를 붙인 오류 문구를 돌려준다.
+/// Windows adb는 쓰던 파일을 연 채로 지우려다 실패해 잘린 파일을 남길 수 있다. 마지막에 쓴 파일을 폰의 크기
+/// (`remote_size`: 폴더 기준 `/` 구분 상대 경로)와 비교해 작으면 빼고, 비교할 수 없으면 문구로 알린다.
+/// 마지막에 쓴 파일이 여럿이면 차례로 비교한다. adb는 한 번에 한 파일만 받으므로 잘린 파일은 많아야 하나다.
+pub async fn keep_partial_folder<Fut: Future<Output = Option<u64>>>(
+    error: String,
+    tmp: &Path,
+    dir: &Path,
+    name: &str,
+    remote_size: impl Fn(String) -> Fut,
+) -> String {
+    // 잘렸을 수 있는 파일. 온전한 파일로 확인되면 뺀다.
+    let mut suspects = last_written_files(tmp);
+    let relative = |file: &Path| file.strip_prefix(tmp).unwrap_or(file).to_string_lossy().replace('\\', "/");
+    while let Some(file) = suspects.first().cloned() {
+        // 폰이 응답하지 않으면 나머지도 묻지 않는다(파일마다 제한 시간까지 기다리게 됨).
+        let Some(size) = remote_size(relative(&file)).await else { break };
+        if std::fs::metadata(&file).is_ok_and(|m| m.len() >= size) {
+            suspects.remove(0);
+            continue;
+        }
+        suspects = if std::fs::remove_file(&file).is_ok() { Vec::new() } else { vec![file] };
+        break;
+    }
+    let caution = match suspects.as_slice() {
+        [] => String::new(),
+        [file] => format!("(마지막 파일이 잘려 있을 수 있음: {})", relative(file)),
+        [file, ..] => format!("(마지막 파일이 잘려 있을 수 있음: {} 등 {}개 중 하나)", relative(file), suspects.len()),
+    };
+    if last_written_files(tmp).is_empty() {
+        let _ = std::fs::remove_dir_all(tmp);
+        return error;
+    }
+    let partial = unique_local_path(dir, &format!("{name} (일부)"), |p| p.exists());
+    let kept = if std::fs::rename(tmp, &partial).is_ok() { partial.as_path() } else { tmp };
+    format!("먼저 받은 파일은 저장 폴더의 '{}'에 남김{caution} · {error}", file_label(kept))
+}
+
 /// 업로드 원본 PC 경로 검증: 절대 경로 · 존재 · 파일 이름 있음. (원본, 폰에 둘 이름) 목록.
 pub fn upload_items(local_paths: &[String]) -> Result<Vec<(PathBuf, String)>, String> {
     if local_paths.is_empty() {
@@ -905,10 +994,22 @@ impl TransferJobs {
         self.jobs.lock().unwrap().get(job_id).is_some_and(|j| j.cancel.send(true).is_ok())
     }
 
-    /// 앱 종료: 비동기 정리를 기다릴 수 없으므로 실행 중 adb만 즉시 종료한다(부분 파일은 남을 수 있음).
+    /// 진행 중인 전송이 있는지(앱 종료 전 확인용).
+    pub fn is_active(&self) -> bool {
+        !self.jobs.lock().unwrap().is_empty()
+    }
+
+    /// 앱 종료: 취소 신호를 보내고 작업이 adb 종료 · 부분 파일 삭제를 마칠 때까지 `SHUTDOWN_WAIT`까지 기다린다.
+    /// 그 안에 끝나지 않은 작업은 adb만 강제 종료한다(임시 파일은 남을 수 있음).
     pub fn shutdown(&self) {
-        self.jobs.lock().unwrap().drain().for_each(|(_, job)| {
+        self.jobs.lock().unwrap().values().for_each(|job| {
             let _ = job.cancel.send(true);
+        });
+        let deadline = Instant::now() + SHUTDOWN_WAIT;
+        while self.is_active() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.jobs.lock().unwrap().drain().for_each(|(_, job)| {
             let pid = job.pid.swap(0, Ordering::SeqCst);
             if pid != 0 {
                 kill_pid(pid);
@@ -968,22 +1069,32 @@ impl TransferJobs {
                 }
                 let name = base_name(&source).to_string();
                 job.emit(Some(name.clone()), i, total, Some(0), false, false, None);
-                // 같은 이름 PC 파일은 덮어쓰지 않고 `이름 (n)`으로 받는다.
-                let target = unique_local_path(&local_dir, &windows_safe_name(&name), |p| p.exists());
+                // 중간에 끊겨도 잘린 파일이 최종 이름으로 남지 않게 임시 이름으로 받는다.
+                let tmp = local_dir.join(download_temp_name(&job.job_id, i));
                 // 일반 파일만 크기를 미리 읽어 전송 중 PC 대상 파일 크기로 퍼센트를 낸다(폴더는 항목 단위).
                 let size = remote_file_size(&adb, &serial, &source, SHELL_TIMEOUT)
                     .await
                     .filter(|&n| n > 0)
-                    .map(|total| SizeSource::Local { path: target.clone(), total });
-                let args = ["-s".into(), serial.clone(), "pull".into(), source.clone(), target.to_string_lossy().to_string()];
-                match job.run(&adb, &serial, &args, Some(name.clone()), i, total, size).await {
+                    .map(|total| SizeSource::Local { path: tmp.clone(), total });
+                let args = ["-s".into(), serial.clone(), "pull".into(), source.clone(), tmp.to_string_lossy().to_string()];
+                let step = job.run(&adb, &serial, &args, Some(name.clone()), i, total, size).await;
+                let local_name = windows_safe_name(&name);
+                // 같은 이름 PC 파일은 덮어쓰지 않고 `이름 (n)`으로 둔다.
+                let step = match step {
+                    Step::Failed(e) if tmp.is_dir() => {
+                        let remote_size = |relative: String| {
+                            let path = join(&source, &relative);
+                            let (adb, serial) = (&adb, &serial);
+                            async move { remote_file_size(adb, serial, &path, PARTIAL_CHECK_TIMEOUT).await }
+                        };
+                        Step::Failed(keep_partial_folder(e, &tmp, &local_dir, &local_name, remote_size).await)
+                    }
+                    step => finish_download(step, &tmp, &local_dir, &local_name),
+                };
+                match step {
                     Step::Done => {}
                     Step::Failed(e) => failures.push(format!("{name}: {e}")),
-                    Step::Cancelled => {
-                        // 전송 전에 없던 경로이므로 부분 다운로드분을 지운다.
-                        let _ = if target.is_dir() { std::fs::remove_dir_all(&target) } else { std::fs::remove_file(&target) };
-                        return job.finish_cancelled(i, total);
-                    }
+                    Step::Cancelled => return job.finish_cancelled(i, total),
                 }
             }
             job.finish(total, failures, 0);
@@ -1775,6 +1886,200 @@ drwxrws---  2 10315 1023  3452 2026-10-12 11:35 alarms\n";
         }
         std::fs::remove_file(&path).unwrap();
         assert_eq!(seen, vec![25, 50, 75, 99]);
+    }
+
+    fn download_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("miru-ut-{}-dl-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn dir_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn download_gets_final_name_only_when_done_and_never_replaces_existing() {
+        let dir = download_dir("done");
+        let tmp = dir.join(download_temp_name("JOB", 0));
+        assert_eq!(tmp.file_name().unwrap(), ".miru_download_JOB_0.tmp");
+
+        // 겹치는 이름 없음 → 원래 이름
+        std::fs::write(&tmp, b"new").unwrap();
+        assert_eq!(finish_download(Step::Done, &tmp, &dir, "a.bin"), Step::Done);
+        assert_eq!(dir_names(&dir), ["a.bin"]);
+
+        // 받는 동안 같은 이름이 생김 → 기존 내용 유지 · `(1)`로 저장
+        std::fs::write(&tmp, b"newer").unwrap();
+        assert_eq!(finish_download(Step::Done, &tmp, &dir, "a.bin"), Step::Done);
+        assert_eq!(dir_names(&dir), ["a (1).bin", "a.bin"]);
+        assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"new");
+        assert_eq!(std::fs::read(dir.join("a (1).bin")).unwrap(), b"newer");
+
+        // 폴더도 같은 규칙
+        std::fs::create_dir(dir.join("Album")).unwrap();
+        std::fs::create_dir(&tmp).unwrap();
+        std::fs::write(tmp.join("1.jpg"), b"x").unwrap();
+        assert_eq!(finish_download(Step::Done, &tmp, &dir, "Album"), Step::Done);
+        assert_eq!(dir_names(&dir), ["Album", "Album (1)", "a (1).bin", "a.bin"]);
+        assert_eq!(dir_names(&dir.join("Album (1)")), ["1.jpg"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_or_cancelled_download_removes_only_temp() {
+        let dir = download_dir("abort");
+        let tmp = dir.join(download_temp_name("JOB", 0));
+        std::fs::write(dir.join("a.bin"), b"original").unwrap();
+        for step in [Step::Cancelled, Step::Failed("device disconnected".into())] {
+            std::fs::write(&tmp, b"partial").unwrap();
+            assert_eq!(finish_download(step.clone(), &tmp, &dir, "a.bin"), step);
+            assert_eq!(dir_names(&dir), ["a.bin"]);
+
+            std::fs::create_dir(&tmp).unwrap();
+            std::fs::write(tmp.join("1.jpg"), b"partial").unwrap();
+            assert_eq!(finish_download(step.clone(), &tmp, &dir, "a.bin"), step);
+            assert_eq!(dir_names(&dir), ["a.bin"]);
+
+            // 임시 파일이 생기기 전에 끝난 경우
+            assert_eq!(finish_download(step.clone(), &tmp, &dir, "a.bin"), step);
+            assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"original");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_folder_keeps_received_files_under_partial_name() {
+        let dir = download_dir("partial");
+        let tmp = dir.join(download_temp_name("JOB", 0));
+        let base = std::time::SystemTime::now();
+        // `(상대 경로, 내용, 쓴 순서)`로 받다 만 폴더를 만든다.
+        let receive = |files: &[(&str, &[u8], u64)]| {
+            for (relative, body, order) in files {
+                let path = tmp.join(relative);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let mut file = std::fs::File::create(&path).unwrap();
+                std::io::Write::write_all(&mut file, body).unwrap();
+                file.set_modified(base + Duration::from_secs(*order)).unwrap();
+            }
+        };
+        let keep = |size: Option<u64>| {
+            keep_partial_folder("device disconnected".into(), &tmp, &dir, "Album", move |relative| async move {
+                assert_eq!(relative, "sub/2.jpg");
+                size
+            })
+        };
+        let files: [(&str, &[u8], u64); 2] = [("z.jpg", b"full", 1), ("sub/2.jpg", b"cut", 2)];
+
+        // 폰 크기보다 작은 마지막 파일은 빼고, 완료본 `Album`은 건드리지 않는다.
+        std::fs::create_dir(dir.join("Album")).unwrap();
+        receive(&files);
+        let text = keep(Some(10)).await;
+        let kept = dir.join("Album (일부)");
+        assert_eq!(text, "먼저 받은 파일은 저장 폴더의 'Album (일부)'에 남김 · device disconnected");
+        assert_eq!(std::fs::read(kept.join("z.jpg")).unwrap(), b"full");
+        assert!(!kept.join("sub/2.jpg").exists());
+
+        // 크기가 같으면 남긴다. 이름이 겹치면 번호를 붙이고 기존 폴더는 그대로 둔다.
+        receive(&files);
+        let text = keep(Some(3)).await;
+        assert!(text.contains("'Album (일부) (1)'에 남김 · "), "{text}");
+        assert!(dir.join("Album (일부) (1)/sub/2.jpg").exists());
+        assert!(!kept.join("sub/2.jpg").exists());
+
+        // 폰이 응답하지 않아 비교할 수 없으면 남기고 파일 이름을 알린다.
+        receive(&files);
+        let text = keep(None).await;
+        assert!(text.contains("'Album (일부) (2)'에 남김(마지막 파일이 잘려 있을 수 있음: sub/2.jpg)"), "{text}");
+        assert!(dir.join("Album (일부) (2)/sub/2.jpg").exists());
+        assert_eq!(dir_names(&dir), ["Album", "Album (일부)", "Album (일부) (1)", "Album (일부) (2)"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 수정 시각 해상도가 거친 저장 장치(FAT 2초 등)에서는 완료본과 잘린 파일의 시각이 같을 수 있다.
+    #[tokio::test]
+    async fn failed_folder_checks_every_file_tied_for_last_write() {
+        let dir = download_dir("partial-tie");
+        let tmp = dir.join(download_temp_name("JOB", 0));
+        let time = std::time::SystemTime::now();
+        let receive = || {
+            std::fs::create_dir(&tmp).unwrap();
+            for (name, body) in [("a-truncated.bin", "cut"), ("m-complete.bin", "full"), ("z-complete.bin", "full")] {
+                std::fs::write(tmp.join(name), body).unwrap();
+                std::fs::File::options().write(true).open(tmp.join(name)).unwrap().set_modified(time).unwrap();
+            }
+        };
+
+        // 이름 순서와 관계없이 잘린 파일만 뺀다.
+        receive();
+        let text = keep_partial_folder("e".into(), &tmp, &dir, "Album", |_| async { Some(4) }).await;
+        assert_eq!(text, "먼저 받은 파일은 저장 폴더의 'Album (일부)'에 남김 · e");
+        assert_eq!(dir_names(&dir.join("Album (일부)")), ["m-complete.bin", "z-complete.bin"]);
+
+        // 폰이 응답하지 않으면 한 번만 묻고, 시각이 같은 파일이 여럿임을 알린다.
+        receive();
+        let asked = std::cell::Cell::new(0);
+        let text = keep_partial_folder("e".into(), &tmp, &dir, "Album", |_| {
+            asked.set(asked.get() + 1);
+            async { None }
+        })
+        .await;
+        assert!(text.contains("(마지막 파일이 잘려 있을 수 있음: a-truncated.bin 등 3개 중 하나)"), "{text}");
+        assert_eq!(asked.get(), 1);
+        assert_eq!(dir_names(&dir.join("Album (일부) (1)")).len(), 3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_folder_without_complete_file_leaves_nothing() {
+        let dir = download_dir("partial-empty");
+        let tmp = dir.join(download_temp_name("JOB", 0));
+        // 빈 하위 폴더만 받음
+        std::fs::create_dir_all(tmp.join("sub")).unwrap();
+        let text = keep_partial_folder("e".into(), &tmp, &dir, "Album", |_| async { unreachable!() }).await;
+        assert_eq!((text.as_str(), dir_names(&dir).len()), ("e", 0));
+        // 첫 파일이 잘림
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("1.jpg"), b"cut").unwrap();
+        let text = keep_partial_folder("e".into(), &tmp, &dir, "Album", |_| async { Some(10) }).await;
+        assert_eq!((text.as_str(), dir_names(&dir).len()), ("e", 0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shutdown_waits_for_job_cleanup() {
+        let dir = download_dir("shutdown");
+        let tmp = dir.join(download_temp_name("JOB", 0));
+        std::fs::write(&tmp, b"partial").unwrap();
+        let jobs = TransferJobs::default();
+        assert!(!jobs.is_active());
+        let (path, out) = (tmp.clone(), dir.clone());
+        jobs.spawn(Arc::new(|_| {}), TransferKind::Download, move |job| async move {
+            let _ = job.cancel.clone().wait_for(|c| *c).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            finish_download(Step::Cancelled, &path, &out, "a.bin");
+            job.finish_cancelled(0, 1);
+        })
+        .unwrap();
+        assert!(jobs.is_active());
+        jobs.shutdown();
+        assert!(!jobs.is_active());
+        assert!(dir_names(&dir).is_empty(), "종료 뒤 임시 파일 잔존");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shutdown_gives_up_on_stuck_job() {
+        let jobs = TransferJobs::default();
+        jobs.spawn(Arc::new(|_| {}), TransferKind::Download, |_job| std::future::pending()).unwrap();
+        let started = Instant::now();
+        jobs.shutdown();
+        assert!(started.elapsed() >= SHUTDOWN_WAIT && started.elapsed() < SHUTDOWN_WAIT * 3);
+        assert!(!jobs.is_active());
     }
 
     // ---- 실기기 (공유 adb 서버 · /sdcard/Download/.miru_test_tmp 생성 후 삭제) ----
