@@ -879,41 +879,58 @@ pub fn finish_download(step: Step, tmp: &Path, dir: &Path, name: &str) -> Step {
     step
 }
 
-/// 폴더 안(하위 포함)에서 가장 늦게 쓴 파일. 파일이 없으면 `None`.
-fn last_written_file(dir: &Path) -> Option<PathBuf> {
-    fn visit(dir: &Path) -> Option<(std::time::SystemTime, PathBuf)> {
+/// 폴더 안(하위 포함)에서 가장 늦게 쓴 파일(경로순). 수정 시각 해상도가 거친 저장 장치(FAT 2초 등)에서는
+/// 여러 파일의 시각이 같을 수 있어 모두 돌려준다. 파일이 없으면 비어 있다.
+fn last_written_files(dir: &Path) -> Vec<PathBuf> {
+    fn visit(dir: &Path) -> Vec<(std::time::SystemTime, PathBuf)> {
         std::fs::read_dir(dir)
-            .ok()?
+            .into_iter()
             .flatten()
-            .filter_map(|e| {
-                let meta = e.metadata().ok()?;
-                if meta.is_dir() { visit(&e.path()) } else { Some((meta.modified().ok()?, e.path())) }
+            .flatten()
+            .flat_map(|e| match e.metadata() {
+                Ok(meta) if meta.is_dir() => visit(&e.path()),
+                Ok(meta) => meta.modified().map(|time| (time, e.path())).into_iter().collect(),
+                Err(_) => Vec::new(),
             })
-            .max()
+            .collect()
     }
-    visit(dir).map(|(_, path)| path)
+    let files = visit(dir);
+    let latest = files.iter().map(|(time, _)| *time).max();
+    let mut last: Vec<_> = files.into_iter().filter(|(time, _)| Some(*time) == latest).map(|(_, path)| path).collect();
+    last.sort();
+    last
 }
 
 /// 실패한 폴더 다운로드 마무리: 먼저 받은 파일을 `이름 (일부)` 폴더로 남기고 위치를 붙인 오류 문구를 돌려준다.
 /// Windows adb는 쓰던 파일을 연 채로 지우려다 실패해 잘린 파일을 남길 수 있다. 마지막에 쓴 파일을 폰의 크기
 /// (`remote_size`: 폴더 기준 `/` 구분 상대 경로)와 비교해 작으면 빼고, 비교할 수 없으면 문구로 알린다.
+/// 마지막에 쓴 파일이 여럿이면 차례로 비교한다. adb는 한 번에 한 파일만 받으므로 잘린 파일은 많아야 하나다.
 pub async fn keep_partial_folder<Fut: Future<Output = Option<u64>>>(
     error: String,
     tmp: &Path,
     dir: &Path,
     name: &str,
-    remote_size: impl FnOnce(String) -> Fut,
+    remote_size: impl Fn(String) -> Fut,
 ) -> String {
-    let mut caution = String::new();
-    if let Some(last) = last_written_file(tmp) {
-        let relative = last.strip_prefix(tmp).unwrap_or(&last).to_string_lossy().replace('\\', "/");
-        let size = remote_size(relative.clone()).await;
-        let intact = size.is_some_and(|size| std::fs::metadata(&last).is_ok_and(|m| m.len() >= size));
-        if !intact && (size.is_none() || std::fs::remove_file(&last).is_err()) {
-            caution = format!("(마지막 파일이 잘려 있을 수 있음: {relative})");
+    // 잘렸을 수 있는 파일. 온전한 파일로 확인되면 뺀다.
+    let mut suspects = last_written_files(tmp);
+    let relative = |file: &Path| file.strip_prefix(tmp).unwrap_or(file).to_string_lossy().replace('\\', "/");
+    while let Some(file) = suspects.first().cloned() {
+        // 폰이 응답하지 않으면 나머지도 묻지 않는다(파일마다 제한 시간까지 기다리게 됨).
+        let Some(size) = remote_size(relative(&file)).await else { break };
+        if std::fs::metadata(&file).is_ok_and(|m| m.len() >= size) {
+            suspects.remove(0);
+            continue;
         }
+        suspects = if std::fs::remove_file(&file).is_ok() { Vec::new() } else { vec![file] };
+        break;
     }
-    if last_written_file(tmp).is_none() {
+    let caution = match suspects.as_slice() {
+        [] => String::new(),
+        [file] => format!("(마지막 파일이 잘려 있을 수 있음: {})", relative(file)),
+        [file, ..] => format!("(마지막 파일이 잘려 있을 수 있음: {} 등 {}개 중 하나)", relative(file), suspects.len()),
+    };
+    if last_written_files(tmp).is_empty() {
         let _ = std::fs::remove_dir_all(tmp);
         return error;
     }
@@ -1980,6 +1997,40 @@ drwxrws---  2 10315 1023  3452 2026-10-12 11:35 alarms\n";
         assert!(text.contains("'Album (일부) (2)'에 남김(마지막 파일이 잘려 있을 수 있음: sub/2.jpg)"), "{text}");
         assert!(dir.join("Album (일부) (2)/sub/2.jpg").exists());
         assert_eq!(dir_names(&dir), ["Album", "Album (일부)", "Album (일부) (1)", "Album (일부) (2)"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 수정 시각 해상도가 거친 저장 장치(FAT 2초 등)에서는 완료본과 잘린 파일의 시각이 같을 수 있다.
+    #[tokio::test]
+    async fn failed_folder_checks_every_file_tied_for_last_write() {
+        let dir = download_dir("partial-tie");
+        let tmp = dir.join(download_temp_name("JOB", 0));
+        let time = std::time::SystemTime::now();
+        let receive = || {
+            std::fs::create_dir(&tmp).unwrap();
+            for (name, body) in [("a-truncated.bin", "cut"), ("m-complete.bin", "full"), ("z-complete.bin", "full")] {
+                std::fs::write(tmp.join(name), body).unwrap();
+                std::fs::File::options().write(true).open(tmp.join(name)).unwrap().set_modified(time).unwrap();
+            }
+        };
+
+        // 이름 순서와 관계없이 잘린 파일만 뺀다.
+        receive();
+        let text = keep_partial_folder("e".into(), &tmp, &dir, "Album", |_| async { Some(4) }).await;
+        assert_eq!(text, "먼저 받은 파일은 저장 폴더의 'Album (일부)'에 남김 · e");
+        assert_eq!(dir_names(&dir.join("Album (일부)")), ["m-complete.bin", "z-complete.bin"]);
+
+        // 폰이 응답하지 않으면 한 번만 묻고, 시각이 같은 파일이 여럿임을 알린다.
+        receive();
+        let asked = std::cell::Cell::new(0);
+        let text = keep_partial_folder("e".into(), &tmp, &dir, "Album", |_| {
+            asked.set(asked.get() + 1);
+            async { None }
+        })
+        .await;
+        assert!(text.contains("(마지막 파일이 잘려 있을 수 있음: a-truncated.bin 등 3개 중 하나)"), "{text}");
+        assert_eq!(asked.get(), 1);
+        assert_eq!(dir_names(&dir.join("Album (일부) (1)")).len(), 3);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
