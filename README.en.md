@@ -48,8 +48,8 @@ Download a build from [GitHub Releases](https://github.com/ForUltraplayer/Miru/r
 
 | Type | File | Notes |
 |---|---|---|
-| Installer | `Miru_0.1.2_x64-setup.exe` | Per-user install (no admin rights) · Korean/English installer UI |
-| Portable | `Miru_0.1.2_x64-portable.zip` | Extract and run `miru.exe` · keep `miru.exe` and `resources\bin` together |
+| Installer | `Miru_0.1.3_x64-setup.exe` | Per-user install (no admin rights) · Korean/English installer UI |
+| Portable | `Miru_0.1.3_x64-portable.zip` | Extract and run `miru.exe` · keep `miru.exe` and `resources\bin` together |
 
 | Requirement | Details |
 |---|---|
@@ -60,7 +60,7 @@ Download a build from [GitHub Releases](https://github.com/ForUltraplayer/Miru/r
 Verify the download against `SHA256SUMS.txt` from the same release:
 
 ```powershell
-Get-FileHash .\Miru_0.1.2_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Miru_0.1.3_x64-setup.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 
@@ -118,8 +118,8 @@ Focusing the mirror window switches the Windows IME to English so key presses re
 
 | Release asset | Contents |
 |---|---|
-| `Miru_0.1.2_x64-setup.exe` | NSIS installer |
-| `Miru_0.1.2_x64-portable.zip` | `miru.exe`, `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `LICENSES/`, `resources/bin/` (15 files) |
+| `Miru_0.1.3_x64-setup.exe` | NSIS installer |
+| `Miru_0.1.3_x64-portable.zip` | `miru.exe`, `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `LICENSES/`, `resources/bin/` (15 files) |
 | `ffmpeg-9.0.2.tar.xz`, `libusb-1.0.30.tar.gz` | LGPL corresponding source (upstream archives, SHA-256 verified) |
 | `SHA256SUMS.txt` | SHA-256 checksums of the files above |
 
@@ -145,7 +145,7 @@ cargo check --all-targets
 cargo test
 cd ..
 
-# 4. Build release artifacts (output: artifacts/v0.1.2/)
+# 4. Build release artifacts (output: artifacts/v0.1.3/)
 powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1
 
 # (Optional) Refresh third-party notices after dependency changes

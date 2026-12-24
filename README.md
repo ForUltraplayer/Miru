@@ -48,8 +48,8 @@ Miru는 제어창과 시스템 트레이를 맡고 실제 미러링 화면은 �
 
 | 방식 | 파일 | 비고 |
 |---|---|---|
-| 설치본 | `Miru_0.1.2_x64-setup.exe` | 현재 사용자 설치(관리자 권한 불필요) · 한국어/영어 설치 화면 |
-| 포터블 | `Miru_0.1.2_x64-portable.zip` | 압축 해제 후 `miru.exe` 실행 · `miru.exe`와 `resources\bin` 폴더 위치 유지 |
+| 설치본 | `Miru_0.1.3_x64-setup.exe` | 현재 사용자 설치(관리자 권한 불필요) · 한국어/영어 설치 화면 |
+| 포터블 | `Miru_0.1.3_x64-portable.zip` | 압축 해제 후 `miru.exe` 실행 · `miru.exe`와 `resources\bin` 폴더 위치 유지 |
 
 | 요구 사항 | 내용 |
 |---|---|
@@ -60,7 +60,7 @@ Miru는 제어창과 시스템 트레이를 맡고 실제 미러링 화면은 �
 무결성은 같은 릴리스의 `SHA256SUMS.txt`와 비교해 확인할 수 있습니다.
 
 ```powershell
-Get-FileHash .\Miru_0.1.2_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Miru_0.1.3_x64-setup.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 
@@ -118,8 +118,8 @@ Get-Content .\SHA256SUMS.txt
 
 | 릴리스 산출물 | 내용 |
 |---|---|
-| `Miru_0.1.2_x64-setup.exe` | NSIS 설치본 |
-| `Miru_0.1.2_x64-portable.zip` | `miru.exe` · `LICENSE` · `NOTICE` · `THIRD_PARTY_NOTICES.md` · `LICENSES/` · `resources/bin/`(15개 파일) |
+| `Miru_0.1.3_x64-setup.exe` | NSIS 설치본 |
+| `Miru_0.1.3_x64-portable.zip` | `miru.exe` · `LICENSE` · `NOTICE` · `THIRD_PARTY_NOTICES.md` · `LICENSES/` · `resources/bin/`(15개 파일) |
 | `ffmpeg-9.0.2.tar.xz` · `libusb-1.0.30.tar.gz` | LGPL 대응 소스(상류 원본 · SHA-256 대조) |
 | `SHA256SUMS.txt` | 위 파일의 SHA-256 체크섬 |
 
@@ -145,7 +145,7 @@ cargo check --all-targets
 cargo test
 cd ..
 
-# 4. 릴리스 빌드 (결과물: artifacts/v0.1.2/)
+# 4. 릴리스 빌드 (결과물: artifacts/v0.1.3/)
 powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1
 
 # (선택) 의존성 변경 시 서드파티 고지 갱신
